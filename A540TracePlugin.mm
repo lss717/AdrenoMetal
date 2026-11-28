@@ -2294,6 +2294,37 @@ static void probe_display_frame(const char *why)
                          d0id, getpid());
                 caller("srv", "h733-state", trig);
             }
+            /* H734: same-display-object identity. The h733-state row above samples
+             * d0 = the server's displays[0]; if the server's own
+             * -displayWithDisplayId: for the recorded id does not hand back that
+             * exact object, the sampled state and the commit path describe
+             * different displays. +[CADisplay mainDisplay] is cross-checked the same
+             * way where the class is visible from this process. A nil is a coverage
+             * statement, never a negative. Read-only. */
+            {
+                Class cadC = NSClassFromString(@"CADisplay");
+                id mainD = nil;
+                Method mById = observer_method(srv, "displayWithDisplayId:");
+                const char *encById = mById ? method_getTypeEncoding(mById) : NULL;
+                id byId = nil;
+                @try {
+                    if (mById)
+                        byId = ((id (*)(id, SEL, uint32_t)) objc_msgSend)(srv,
+                            @selector(displayWithDisplayId:), d0id);
+                    if (cadC)
+                        mainD = ((id (*)(id, SEL)) objc_msgSend)(cadC,
+                            @selector(mainDisplay));
+                } @catch (id exception) { /* nils stand as coverage */ }
+                char ident[200];
+                snprintf(ident, sizeof ident,
+                         "%s byId=%d enc=%.12s is_d0=%d main=%d main_is_d0=%d id=0x%x pid=%d",
+                         why, byId ? 1 : 0, encById ? encById : "-",
+                         (byId && byId == d0) ? 1 : 0,
+                         mainD ? 1 : 0,
+                         (mainD && mainD == d0) ? 1 : 0,
+                         d0id, getpid());
+                caller("srv", "h734-identity", ident);
+            }
             /* H292: the display has no context while two exist.  Describe each one:
              * its id, client port, layer class, layer bounds, sublayer count and whether
              * the layer already carries contents.  Read-only. */

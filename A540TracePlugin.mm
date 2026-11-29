@@ -2668,13 +2668,27 @@ static void probe_display_frame(const char *why)
                     }
                     if (tmr2 >= 0x10000 && (tmr2 >> 40) < 0x200)
                         memcpy(&tc9, (const char *)tmr2 + 0xc9, sizeof tc9);
+                    uintptr_t fbobj = 0;
+                    const char *fbcls = "-";
+                    char fbbuf[80];
+                    if (d60 >= 0x10000 && (d60 >> 40) < 0x200)
+                        memcpy(&fbobj, (const char *)d60 + 0x6378, sizeof fbobj);
+                    if (fbobj >= 0x10000 && (fbobj >> 40) < 0x200) {
+                        Class fc = object_getClass((__bridge id)(void *)(uintptr_t)fbobj);
+                        fbcls = fc ? class_getName(fc) : "?metaless";
+                    } else if (fbobj) {
+                        snprintf(fbbuf, sizeof fbbuf, "raw:0x%llx",
+                                 (unsigned long long)fbobj);
+                        fbcls = fbbuf;
+                    }
                     snprintf(row, sizeof row,
                              "%s s398=%u s39c=%u tsh=%d c6c19=%u m258=0x%04x "
-                             "tc9=%u",
+                             "tc9=%d fb=0x%llx fbcls=%.46s",
                              why, (unsigned)b398, (unsigned)b39c,
                              tsh ? 1 : 0, (unsigned)b6c19,
-                             (unsigned)(w258 & 0x1c00), (unsigned)tc9);
-                    caller("d0", "h735g-tail", row);
+                             (unsigned)(w258 & 0x1c00), (int)tc9,
+                             (unsigned long long)fbobj, fbcls);
+                    caller("d0", "h735h-tail", row);
                 }
                 snprintf(row, sizeof row,
                          "%s hop=%d srv2=%d obj=0x%llx 2a1=0x%02x "

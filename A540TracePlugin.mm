@@ -2769,6 +2769,24 @@ static void probe_display_frame(const char *why)
                                  k6,
                                  (unsigned long long)(t6 ? t6 - sl : 0));
                         caller("d0", "h735k-alloc", row);
+                        static const uintptr_t pool[6] = {
+                            0x1ba64c56cULL, 0x1ba64c7d0ULL, 0x1ba64c5fcULL,
+                            0x1ba64c518ULL, 0x1ba64c53cULL, 0x1ba64c560ULL
+                        };
+                        int pk[6];
+                        char pp[6][24];
+                        for (int q = 0; q < 6; ++q) {
+                            pk[q] = 0;
+                            uintptr_t tv = h735j_decode(pool[q] + sl, &pk[q]);
+                            snprintf(pp[q], sizeof pp[q], "k%d:0x%llx",
+                                     pk[q],
+                                     (unsigned long long)(tv ? tv - sl : 0));
+                        }
+                        snprintf(row, sizeof row,
+                                 "%s p1=%.20s p2=%.20s p3=%.20s p4=%.20s "
+                                 "p5=%.20s p6=%.20s",
+                                 why, pp[0], pp[1], pp[2], pp[3], pp[4], pp[5]);
+                        caller("d0", "h735l-pool", row);
                     }
                 }
                 snprintf(row, sizeof row,

@@ -2370,11 +2370,11 @@ static void probe_display_frame(const char *why)
                 }
                 const uintptr_t QVM = 0x189429000ULL;
                 int hop = 0;
-                if (impl && (impl >> 40) < 0x200) {
+                if (impl >= 0x10000 && (impl >> 40) < 0x200) {
                     memcpy(&disp, (const char *)impl + 0x40, sizeof disp);
-                    if (disp && (disp >> 40) < 0x200) {
+                    if (disp >= 0x10000 && (disp >> 40) < 0x200) {
                         memcpy(&obj, (const char *)disp + 0x60, sizeof obj);
-                        if (obj && (obj >> 40) < 0x200) hop = 1;
+                        if (obj >= 0x10000 && (obj >> 40) < 0x200) hop = 1;
                     }
                 }
                 uint32_t oid = 0xffffffffU;
@@ -2387,7 +2387,7 @@ static void probe_display_frame(const char *why)
                     memcpy(&vp, (const char *)obj, sizeof vp);
                 }
                 uintptr_t s_b8 = 0, s_c0 = 0, s_c8 = 0, s_d0 = 0;
-                if (vp && (vp >> 40) < 0x200) {
+                if (vp >= 0x10000 && (vp >> 40) < 0x200) {
                     memcpy(&s_b8, (const char *)vp + 0xb8, sizeof s_b8);
                     memcpy(&s_c0, (const char *)vp + 0xc0, sizeof s_c0);
                     memcpy(&s_c8, (const char *)vp + 0xc8, sizeof s_c8);
@@ -2419,7 +2419,7 @@ static void probe_display_frame(const char *why)
                     memcpy(&p278, o + 0x278, sizeof p278);
                     memcpy(&b6658, o + 0x6658, sizeof b6658);
                     memcpy(&b6bd5, o + 0x6bd5, sizeof b6bd5);
-                    if (conn && (conn >> 40) < 0x200) {
+                    if (conn >= 0x10000 && (conn >> 40) < 0x200) {
                         memcpy(&cb1, (const char *)conn + 1, sizeof cb1);
                         memcpy(&cb2, (const char *)conn + 2, sizeof cb2);
                         memcpy(&cb3, (const char *)conn + 3, sizeof cb3);
@@ -2437,14 +2437,14 @@ static void probe_display_frame(const char *why)
                 uintptr_t tmr = 0;
                 if (deep) {
                     memcpy(&node, (const char *)obj + 0x20, sizeof node);
-                    if (node && (node >> 40) < 0x200) {
+                    if (node >= 0x10000 && (node >> 40) < 0x200) {
                         memcpy(&srv, (const char *)node, sizeof srv);
-                        if (srv && (srv >> 40) < 0x200) {
+                        if (srv >= 0x10000 && (srv >> 40) < 0x200) {
                             memcpy(&back, (const char *)srv + 0x60, sizeof back);
                             memcpy(&svp, (const char *)srv, sizeof svp);
                             memcpy(&b39d, (const char *)srv + 0x39d, sizeof b39d);
                             memcpy(&tmr, (const char *)srv + 0x300, sizeof tmr);
-                            if (svp && (svp >> 40) < 0x200) {
+                            if (svp >= 0x10000 && (svp >> 40) < 0x200) {
                                 uintptr_t ss = 0;
                                 memcpy(&ss, (const char *)svp + 0x288, sizeof ss);
                                 s288ok = (qb && ss == qb + (0x1896b55dcULL - QVM)) ? 1 : 0;
@@ -2476,11 +2476,11 @@ static void probe_display_frame(const char *why)
                 uintptr_t impl2 = 0, xd = 0, obj3 = 0, conn3 = 0;
                 int hop3 = 0;
                 memcpy(&impl2, (const char *)(__bridge void *)d0 + 0x8, sizeof impl2);
-                if (impl2 && (impl2 >> 40) < 0x200) {
+                if (impl2 >= 0x10000 && (impl2 >> 40) < 0x200) {
                     memcpy(&xd, (const char *)impl2 + 0x40, sizeof xd);
-                    if (xd && (xd >> 40) < 0x200) {
+                    if (xd >= 0x10000 && (xd >> 40) < 0x200) {
                         memcpy(&obj3, (const char *)xd + 0x60, sizeof obj3);
-                        if (obj3 && (obj3 >> 40) < 0x200) {
+                        if (obj3 >= 0x10000 && (obj3 >> 40) < 0x200) {
                             hop3 = 1;
                             memcpy(&conn3, (const char *)obj3 + 0x290, sizeof conn3);
                         }
@@ -2503,10 +2503,10 @@ static void probe_display_frame(const char *why)
                     for (int k = 0; k < 10; ++k) {
                         uintptr_t w = 0;
                         memcpy(&w, (const char *)impl2 + k * 8, sizeof w);
-                        if (!w || (w >> 40) >= 0x200) continue;
+                        if (w < 0x10000 || (w >> 40) >= 0x200) continue;
                         uintptr_t vv = 0;
                         memcpy(&vv, (const char *)w, sizeof vv);
-                        if (!vv || (vv >> 40) >= 0x200) continue;
+                        if (vv < 0x10000 || (vv >> 40) >= 0x200) continue;
                         uintptr_t c0 = 0, b8 = 0;
                         memcpy(&c0, (const char *)vv + 0xc0, sizeof c0);
                         memcpy(&b8, (const char *)vv + 0xb8, sizeof b8);
@@ -2532,7 +2532,7 @@ static void probe_display_frame(const char *why)
                     uint8_t s39d = 0xff;
                     memcpy(&s39d, (const char *)srv2 + 0x39d, sizeof s39d);
                     memcpy(&tmr2, (const char *)srv2 + 0x300, sizeof tmr2);
-                    if (conn3 && (conn3 >> 40) < 0x200) {
+                    if (conn3 >= 0x10000 && (conn3 >> 40) < 0x200) {
                         memcpy(&b0, (const char *)conn3 + 0, 1);
                         memcpy(&b1, (const char *)conn3 + 1, 1);
                         memcpy(&b2, (const char *)conn3 + 2, 1);

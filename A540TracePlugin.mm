@@ -2341,23 +2341,24 @@ static void probe_display_frame(const char *why)
                 caller("srv", "h734-identity", ident);
             }
 
-            /* H735b scout-then-walk. The H735 direct walk faulted bb at the first
-             * census: the _impl struct's leading qwords are ASCII data (the trap
-             * far decoded to the "MUTEX" string area), so the first field is NOT
-             * the polymorphic base - v60 only ever printed the ivar VALUE, never
-             * dereferenced it, so no prior round proved the vptr assumption.
-             * This pass (a) reads ONLY qwords of the _impl struct itself - the
-             * h684 rows proved that page readable, (b) reports every qword plus
-             * a candidate count for values inside the QC __DATA_CONST vtable
-             * window, and (c) performs the gate walk ONLY when a candidate's
-             * own slot table matches is_enabled/set_enabled/is_ready at the
-             * expected QC text addresses - three independent agreements, which
-             * also pin the image-base arithmetic. No unverified pointer is ever
-             * dereferenced. */
+            /* H735c: the verified chain. Offline 21H461 QC disassembly of the
+             * display's OWN ObjC getters (-[CAWindowServerDisplay displayId],
+             * name, isBlanked, updateRequestCallback, allowsDisplayCompositing,
+             * nits) reads impl=[self+8], disp=[impl+0x40], iomfb=[disp+0x60],
+             * then displayId=[iomfb+0x10], name=[iomfb+0x68], blank byte
+             * [iomfb+0x290 conn]+1, comp byte [disp+0x1e3]. So iomfb is the
+             * IOMFBDisplay whose C++ gates §486-488 mapped: is_enabled =
+             * [iomfb+0x248] && [iomfb+0x6bcd]; is_ready = conn bytes 2/3 at
+             * [iomfb+0x290]; framebuffer = [iomfb+0x6378]. Every hop is
+             * null-guarded like QC's own getters; identity is RE-CHECKED
+             * through the object itself (iomfb displayId equals the sampled
+             * d0id and the four vtable slots agree with QC text addresses),
+             * so a match row is proof, and any broken hop prints -1 without
+             * dereferencing further. The bound-server list [iomfb+0x20] is
+             * walked with the back-pointer identity test. */
             {
-                uintptr_t impl = 0;
-                memcpy(&impl, (const char *)(__bridge void *)d0 + 0x8,
-                       sizeof impl);
+                uintptr_t impl = 0, disp = 0, obj = 0, vp = 0, node = 0, srv = 0, svp = 0, back = 0;
+                memcpy(&impl, (const char *)(__bridge void *)d0 + 0x8, sizeof impl);
                 uintptr_t qb = 0;
                 unsigned int nic = _dyld_image_count();
                 for (unsigned int ii = 0; ii < nic; ++ii) {
@@ -2368,83 +2369,96 @@ static void probe_display_frame(const char *why)
                     }
                 }
                 const uintptr_t QVM = 0x189429000ULL;
-                const uintptr_t vlo = qb + (0x1e6916020ULL - QVM);
-                const uintptr_t vhi = vlo + 0x10000;
-                uintptr_t q[16];
-                int ncand = 0, candIdx = -1;
-                for (int k = 0; k < 16; ++k) q[k] = 0;
+                int hop = 0;
                 if (impl && (impl >> 40) < 0x200) {
-                    for (int k = 0; k < 16; ++k) {
-                        memcpy(&q[k], (const char *)impl + k * 8, sizeof q[k]);
-                        if (q[k] >= vlo && q[k] < vhi) {
-                            if (candIdx < 0) candIdx = k;
-                            ++ncand;
-                        }
+                    memcpy(&disp, (const char *)impl + 0x40, sizeof disp);
+                    if (disp && (disp >> 40) < 0x200) {
+                        memcpy(&obj, (const char *)disp + 0x60, sizeof obj);
+                        if (obj && (obj >> 40) < 0x200) hop = 1;
                     }
                 }
-                char sc[200];
-                snprintf(sc, sizeof sc,
-                         "%s impl=0x%llx qb=0x%llx q0=0x%llx q1=0x%llx "
-                         "q2=0x%llx q3=0x%llx nc=%d ci=%d pid=%d",
-                         why, (unsigned long long)impl, (unsigned long long)qb,
-                         (unsigned long long)q[0], (unsigned long long)q[1],
-                         (unsigned long long)q[2], (unsigned long long)q[3],
-                         ncand, candIdx, getpid());
-                caller("d0", "h735-scout", sc);
-                snprintf(sc, sizeof sc,
-                         "%s q4=0x%llx q5=0x%llx q6=0x%llx q7=0x%llx "
-                         "q8=0x%llx q9=0x%llx q10=0x%llx q11=0x%llx",
-                         why, (unsigned long long)q[4], (unsigned long long)q[5],
-                         (unsigned long long)q[6], (unsigned long long)q[7],
-                         (unsigned long long)q[8], (unsigned long long)q[9],
-                         (unsigned long long)q[10], (unsigned long long)q[11]);
-                caller("d0", "h735-scout2", sc);
-                snprintf(sc, sizeof sc,
-                         "%s q12=0x%llx q13=0x%llx q14=0x%llx q15=0x%llx "
-                         "vlo=0x%llx vhi=0x%llx",
-                         why, (unsigned long long)q[12], (unsigned long long)q[13],
-                         (unsigned long long)q[14], (unsigned long long)q[15],
-                         (unsigned long long)vlo, (unsigned long long)vhi);
-                caller("d0", "h735-scout3", sc);
-                /* walk: only a unique window candidate whose vtable agrees */
-                uintptr_t base = 0, vp = 0;
-                if (ncand == 1 && candIdx >= 0) {
-                    vp = q[candIdx];
-                    uintptr_t s_b8 = 0, s_c0 = 0, s_c8 = 0, s_d0 = 0;
+                uint32_t oid = 0xffffffffU;
+                uint8_t comp = 0xff;
+                uintptr_t oname = 0;
+                if (hop) {
+                    memcpy(&oid, (const char *)obj + 0x10, sizeof oid);
+                    memcpy(&oname, (const char *)obj + 0x68, sizeof oname);
+                    memcpy(&comp, (const char *)disp + 0x1e3, sizeof comp);
+                    memcpy(&vp, (const char *)obj, sizeof vp);
+                }
+                uintptr_t s_b8 = 0, s_c0 = 0, s_c8 = 0, s_d0 = 0;
+                if (vp && (vp >> 40) < 0x200) {
                     memcpy(&s_b8, (const char *)vp + 0xb8, sizeof s_b8);
+                    memcpy(&s_c0, (const char *)vp + 0xc0, sizeof s_c0);
                     memcpy(&s_c8, (const char *)vp + 0xc8, sizeof s_c8);
                     memcpy(&s_d0, (const char *)vp + 0xd0, sizeof s_d0);
-                    memcpy(&s_c0, (const char *)vp + 0xc0, sizeof s_c0);
-                    const int m_ien = s_c8 == qb + (0x189509f94ULL - QVM);
-                    const int m_ste = s_d0 == qb + (0x189511124ULL - QVM);
-                    const int m_rdy = s_c0 == qb + (0x189510848ULL - QVM);
-                    const int m_fbf = s_b8 == qb + (0x1896d7c3cULL - QVM);
-                    if (m_ien && m_ste && m_rdy && m_fbf) base = impl + candIdx * 8;
-                    snprintf(sc, sizeof sc,
-                             "%s cand=0x%llx idx=%d hits=%d%d%d%d base=0x%llx",
-                             why, (unsigned long long)vp, candIdx, m_ien, m_ste,
-                             m_rdy, m_fbf, (unsigned long long)base);
-                    caller("d0", "h735-cand", sc);
                 }
-                if (base && (base >> 40) < 0x200) {
-                    uintptr_t p248 = 0, conn = 0, fb = 0;
-                    uint8_t b6bcd = 0xff, cb2 = 0xff, cb3 = 0xff;
-                    memcpy(&p248, (const char *)base + 0x248, sizeof p248);
-                    memcpy(&b6bcd, (const char *)base + 0x6bcd, sizeof b6bcd);
-                    memcpy(&conn, (const char *)base + 0x290, sizeof conn);
-                    memcpy(&fb, (const char *)base + 0x6378, sizeof fb);
-                    if (conn && (conn >> 48) == 0) {
+                const int m_fbf = qb && s_b8 == qb + (0x1896d7c3cULL - QVM);
+                const int m_rdy = qb && s_c0 == qb + (0x189510848ULL - QVM);
+                const int m_ien = qb && s_c8 == qb + (0x189509f94ULL - QVM);
+                const int m_ste = qb && s_d0 == qb + (0x189511124ULL - QVM);
+                const int idok = hop && oid == d0id;
+                char gate[300];
+                snprintf(gate, sizeof gate,
+                         "%s hop=%d obj=0x%llx oid=0x%x idok=%d oname=0x%llx "
+                         "matches=%d%d%d%d comp=%d pid=%d",
+                         why, hop, (unsigned long long)obj, oid, idok,
+                         (unsigned long long)oname, m_fbf, m_rdy, m_ien,
+                         m_ste, (unsigned)comp, getpid());
+                caller("d0", "h735c-chain", gate);
+                int deep = (hop && idok && m_fbf && m_rdy && m_ien && m_ste);
+                uintptr_t p248 = 0, conn = 0, fb = 0, p278 = 0;
+                uint8_t b6bcd = 0xff, cb1 = 0xff, cb2 = 0xff, cb3 = 0xff,
+                        b6658 = 0xff, b6bd5 = 0xff;
+                if (deep) {
+                    const char *o = (const char *)obj;
+                    memcpy(&p248, o + 0x248, sizeof p248);
+                    memcpy(&b6bcd, o + 0x6bcd, sizeof b6bcd);
+                    memcpy(&conn, o + 0x290, sizeof conn);
+                    memcpy(&fb, o + 0x6378, sizeof fb);
+                    memcpy(&p278, o + 0x278, sizeof p278);
+                    memcpy(&b6658, o + 0x6658, sizeof b6658);
+                    memcpy(&b6bd5, o + 0x6bd5, sizeof b6bd5);
+                    if (conn && (conn >> 40) < 0x200) {
+                        memcpy(&cb1, (const char *)conn + 1, sizeof cb1);
                         memcpy(&cb2, (const char *)conn + 2, sizeof cb2);
                         memcpy(&cb3, (const char *)conn + 3, sizeof cb3);
                     }
-                    snprintf(sc, sizeof sc,
-                             "%s p248=%d b6bcd=%u conn=0x%llx cb=%u/%u fb=%d "
-                             "pid=%d",
-                             why, p248 ? 1 : 0, (unsigned)b6bcd,
-                             (unsigned long long)conn, (unsigned)cb2,
-                             (unsigned)cb3, fb ? 1 : 0, getpid());
-                    caller("d0", "h735-gate", sc);
                 }
+                snprintf(gate, sizeof gate,
+                         "%s deep=%d p248=%d b6bcd=%u ien=%d conn=0x%llx "
+                         "cb=%d/%d/%d fb=%d p278=%d b6658=%u b6bd5=%u",
+                         why, deep, p248 ? 1 : 0, (unsigned)b6bcd,
+                         (p248 && b6bcd) ? 1 : 0, (unsigned long long)conn,
+                         cb1, cb2, cb3, fb ? 1 : 0, p278 ? 1 : 0,
+                         (unsigned)b6658, (unsigned)b6bd5);
+                caller("d0", "h735c-gate", gate);
+                uint8_t b39d = 0xff, s288ok = 0;
+                uintptr_t tmr = 0;
+                if (deep) {
+                    memcpy(&node, (const char *)obj + 0x20, sizeof node);
+                    if (node && (node >> 40) < 0x200) {
+                        memcpy(&srv, (const char *)node, sizeof srv);
+                        if (srv && (srv >> 40) < 0x200) {
+                            memcpy(&back, (const char *)srv + 0x60, sizeof back);
+                            memcpy(&svp, (const char *)srv, sizeof svp);
+                            memcpy(&b39d, (const char *)srv + 0x39d, sizeof b39d);
+                            memcpy(&tmr, (const char *)srv + 0x300, sizeof tmr);
+                            if (svp && (svp >> 40) < 0x200) {
+                                uintptr_t ss = 0;
+                                memcpy(&ss, (const char *)svp + 0x288, sizeof ss);
+                                s288ok = (qb && ss == qb + (0x1896b55dcULL - QVM)) ? 1 : 0;
+                            }
+                        }
+                    }
+                }
+                snprintf(gate, sizeof gate,
+                         "%s node=%d srv=0x%llx back=%d acc=%d b39d=0x%02x "
+                         "bit1=%d tmr=%d pid=%d",
+                         why, node ? 1 : 0, (unsigned long long)srv,
+                         (back == obj) ? 1 : 0, (unsigned)s288ok,
+                         (unsigned)b39d, (b39d >> 1) & 1, tmr ? 1 : 0, getpid());
+                caller("d0", "h735c-srv", gate);
             }
             /* H292: the display has no context while two exist.  Describe each one:
              * its id, client port, layer class, layer bounds, sublayer count and whether

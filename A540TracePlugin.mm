@@ -341,6 +341,41 @@ static void dump_observer_encodings(const char *label, id object,
 
 /* A deliberately bounded read-only layer walk. Root CALayer.contents is not a
  * reliable scene indicator: remote contexts commonly put content in sublayers. */
+/* H747E: verified IOSurface helpers (dlopen keeps the bundle
+ * dependency-free contract). Ground truth for the kernel-side
+ * candidate-field cross-check in NATIVE_SURF dims rows. */
+static CFTypeID h747_iosurface_type_id(void)
+{
+    static CFTypeID tid = 0;
+    static int done = 0;
+    if (!done) {
+        done = 1;
+        void *h = dlopen(
+            "/System/Library/Frameworks/IOSurface.framework/IOSurface",
+            1);
+        if (h) {
+            unsigned long (*gt)(void) = (unsigned long(*)(void))
+                dlsym(h, "IOSurfaceGetTypeID");
+            if (gt) tid = (CFTypeID)gt();
+        }
+    }
+    return tid;
+}
+static uint32_t h747_iosurface_id_of(id ob)
+{
+    static unsigned (*gi)(const void*) = NULL;
+    static int done = 0;
+    if (!done) {
+        done = 1;
+        void *h = dlopen(
+            "/System/Library/Frameworks/IOSurface.framework/IOSurface",
+            1);
+        if (h) gi = (unsigned(*)(const void*))dlsym(h,
+            "IOSurfaceGetID");
+    }
+    return (gi && ob) ? (uint32_t)gi((__bridge const void *)ob) : 0u;
+}
+static unsigned gH747SurfSeen;
 static void dump_layer_tree(id layer, unsigned depth, unsigned *visited,
                             unsigned *nodes_with_contents)
 {
@@ -353,6 +388,27 @@ static void dump_layer_tree(id layer, unsigned depth, unsigned *visited,
     const bool opaque = observer_bool(layer, "isOpaque", false);
     id contents = observer_object(layer, "contents");
     if (contents && nodes_with_contents) (*nodes_with_contents)++;
+    /* H747E: capture up to TWO DISTINCT real IOSurface refs from
+     * the layer tree (verified via CFGetTypeID against the
+     * dlsym-ed IOSurfaceGetTypeID) and print their userland
+     * IOSurfaceGetID - the ground-truth anchor for the kernel
+     * dims cand= fields. fbobj itself is an
+     * IOMobileFramebufferRef handle, NOT an IOSurface - that
+     * probe stays for the record but match=0 there is EXPECTED
+     * (wrong-object note, per gate). */
+    if (contents && gH747SurfSeen < 2) {
+        CFTypeID st = h747_iosurface_type_id();
+        if (st && CFGetTypeID((CFTypeRef)contents) == st) {
+            gH747SurfSeen++;
+            char sd[140];
+            snprintf(sd, sizeof sd,
+                "surf#%u node=%u cls=%.24s id=%u",
+                gH747SurfSeen, index,
+                object_getClassName(contents),
+                h747_iosurface_id_of(contents));
+            caller("h747", "surf", sd);
+        }
+    }
     id context = observer_object(layer, "context");
     const uint32_t contextId = observer_u32(layer, "contextId", UINT32_MAX);
     id sublayers = observer_object(layer, "sublayers");

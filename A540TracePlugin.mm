@@ -2754,6 +2754,22 @@ static void probe_display_frame(const char *why)
                     snprintf(row, sizeof row, "%s is1=%.56s is2=%.56s is3=%.56s",
                              why, i1, i2, i3);
                     caller("d0", "h735j-isl", row);
+                    if (qb2) {
+                        const uintptr_t sl = qb2 - QVM2;
+                        int k4 = 0, k5 = 0, k6 = 0;
+                        uintptr_t t4 = h735j_decode(0x1ba64c974ULL + sl, &k4);
+                        uintptr_t t5 = h735j_decode(0x1ba64c554ULL + sl, &k5);
+                        uintptr_t t6 = h735j_decode(0x1ba64c548ULL + sl, &k6);
+                        snprintf(row, sizeof row,
+                                 "%s i4=k%d:0x%llx i5=k%d:0x%llx i6=k%d:0x%llx",
+                                 why, k4,
+                                 (unsigned long long)(t4 ? t4 - sl : 0),
+                                 k5,
+                                 (unsigned long long)(t5 ? t5 - sl : 0),
+                                 k6,
+                                 (unsigned long long)(t6 ? t6 - sl : 0));
+                        caller("d0", "h735k-alloc", row);
+                    }
                 }
                 snprintf(row, sizeof row,
                          "%s hop=%d srv2=%d obj=0x%llx 2a1=0x%02x "

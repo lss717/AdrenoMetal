@@ -2814,6 +2814,19 @@ static void probe_display_frame(const char *why)
                                  (unsigned long long)o7c8,
                                  (unsigned long long)l380, (unsigned)c388);
                         caller("d0", "h735m-open", row);
+                        /* H735n: the two capability-query islands */
+                        {
+                            int ka = 0, kb = 0;
+                            uintptr_t ta = h735j_decode(0x18da80b48ULL + sl, &ka);
+                            uintptr_t tb = h735j_decode(0x18da7e8f8ULL + sl, &kb);
+                            snprintf(row, sizeof row,
+                                     "%s q1=k%d:0x%llx q2=k%d:0x%llx",
+                                     why, ka,
+                                     (unsigned long long)(ta ? ta - sl : 0),
+                                     kb,
+                                     (unsigned long long)(tb ? tb - sl : 0));
+                            caller("d0", "h735n-cap", row);
+                        }
                     }
                 }
                 snprintf(row, sizeof row,

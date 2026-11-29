@@ -713,17 +713,6 @@ static void trace_disp_set_updcb(id self, SEL selector, void *blk)
  * + adrp base, then either add (direct target) or ldr (GOT slot read).
  * Returns the raw target; *kind 1=direct 2=got. Same encoding the offline
  * dsc-work stubres.py validates. */
-/* H738: counting sinks for the active vsync-notification comparison.
- * The delivery tail-branches to [disp+0x710] with (disp, ts0, ret, msg2,
- * ctx6d8) after kern_EnableNotifications lands; the HotPlug-style slot
- * [disp+0x5d0] receives (ref, packed msg, ctx).  Both sinks only count;
- * no dereference, no return payload. */
-static volatile unsigned long long h738_hits5d0;
-static void h738_sink5d0(uintptr_t d, uint64_t w, uintptr_t c)
-{
-    (void)d; (void)w; (void)c;
-    h738_hits5d0 = h738_hits5d0 + 1ULL;
-}
 static uintptr_t h735j_decode(uintptr_t va, int *kind)
 {
     *kind = 0;
@@ -2951,69 +2940,6 @@ static void probe_display_frame(const char *why)
                                      (v8e0 && (v8e0 - sl) == 0x1b63d5be8ULL) ? 1 : 0);
                             caller("d0", "h737-dsp", row);
                         }
-                        /* H739: framework-native vsync lifecycle, once per
-                         * boot, on the verified kern-variant primary display.
-                         * No slot is ever poked by hand: GetVSyncRunLoopSource
-                         * (0x1b63d4058) tail-calls [fb+0x9d8] =
-                         * kern_GetRunLoopSource(fb,5):
-                         * IONotificationPortCreate -> [fb+0x6e0],
-                         * IOConnectSetNotificationPort([fb+0x14],5,port,0),
-                         * IONotificationPortGetRunLoopSource -> [fb+0x6e8];
-                         * the source is then CFRunLoopAddSource-d to the main
-                         * run loop; finally EnableVSyncNotifications stores
-                         * the counting sink -> [fb+0x710] and ctx ->
-                         * [fb+0x6d8] itself and sends sel72.  Rows report the
-                         * port/source creation, the Enable return, slot
-                         * ownership, and the sink hit count. */
-                        {
-                            uintptr_t p9d8 = 0, pv8e0 = 0, p6e0 = 0, p6e8 = 0;
-                            uintptr_t p710 = 0, p6d8 = 0, src = 0;
-                            int getret = 0, addret = 0, enret = -1000;
-                            if (fbobj >= 0x10000 && (fbobj >> 40) < 0x200) {
-                                memcpy(&p9d8, (const char *)fbobj + 0x9d8, sizeof p9d8);
-                                memcpy(&pv8e0, (const char *)fbobj + 0x8e0, sizeof pv8e0);
-                                memcpy(&p6e0, (const char *)fbobj + 0x6e0, sizeof p6e0);
-                                memcpy(&p6e8, (const char *)fbobj + 0x6e8, sizeof p6e8);
-                                memcpy(&p710, (const char *)fbobj + 0x710, sizeof p710);
-                                memcpy(&p6d8, (const char *)fbobj + 0x6d8, sizeof p6d8);
-                            }
-                            static int h739_state;
-                            if (h739_state == 0 && fbobj >= 0x10000 &&
-                                (fbobj >> 40) < 0x200 && pv8e0 &&
-                                (pv8e0 - sl) == 0x1b63d6450ULL && p9d8 &&
-                                (p9d8 - sl) == 0x1b63d6bf0ULL &&
-                                p6e0 == 0 && p6e8 == 0) {
-                                h739_state = 1;
-                                void *gfn = (void *)(qb2 + (0x1b63d4058ULL - QVM2));
-                                src = (uintptr_t)((void *(*)(uintptr_t))gfn)(fbobj);
-                                memcpy(&p6e0, (const char *)fbobj + 0x6e0, sizeof p6e0);
-                                memcpy(&p6e8, (const char *)fbobj + 0x6e8, sizeof p6e8);
-                                if (!src && p6e8) src = p6e8;
-                                getret = src ? 1 : 0;
-                                if (src) {
-                                    CFRunLoopAddSource(CFRunLoopGetMain(),
-                                        (CFRunLoopSourceRef)src,
-                                        kCFRunLoopCommonModes);
-                                    addret = 1;
-                                    void *enfn = (void *)(qb2 + (0x1b63d4074ULL - QVM2));
-                                    enret = (int)(long)((long (*)(uintptr_t, void *, uintptr_t))
-                                        enfn)(fbobj, (void *)&h738_sink5d0, 0xBEEF738ULL);
-                                    memcpy(&p710, (const char *)fbobj + 0x710, sizeof p710);
-                                    memcpy(&p6d8, (const char *)fbobj + 0x6d8, sizeof p6d8);
-                                    h739_state = 2;
-                                }
-                            }
-                            snprintf(row, sizeof row,
-                                     "%s st=%d src=0x%llx get=%d add=%d en=%d "
-                                     "6e0=%d 6e8=%d 710sink=%d 6d8=0x%llx hits=%llu",
-                                     why, (int)h739_state,
-                                     (unsigned long long)src, getret, addret, enret,
-                                     p6e0 ? 1 : 0, p6e8 ? 1 : 0,
-                                     (p710 == (uintptr_t)(void *)&h738_sink5d0) ? 1 : 0,
-                                     (unsigned long long)p6d8,
-                                     (unsigned long long)h738_hits5d0);
-                            caller("d0", "h739-rls", row);
-                        }
                         /* H740: five passive words separating the two
                          * remaining display-timer hypotheses.
                          * CADisplayTimerAddToRunLoop arms ONLY when
@@ -3035,14 +2961,30 @@ static void probe_display_frame(const char *why)
                             }
                             if (srv2 >= 0x10000 && (srv2 >> 40) < 0x200)
                                 memcpy(&b39d, (const char *)srv2 + 0x39d, sizeof b39d);
+                            uintptr_t r370 = 0, q6e0 = 0, q6e8 = 0, q710 = 0,
+                                    q6d8 = 0;
+                            if (srv2 >= 0x10000 && (srv2 >> 40) < 0x200)
+                                memcpy(&r370, (const char *)srv2 + 0x370,
+                                       sizeof r370);
+                            if (fbobj >= 0x10000 && (fbobj >> 40) < 0x200) {
+                                memcpy(&q6e0, (const char *)fbobj + 0x6e0, sizeof q6e0);
+                                memcpy(&q6e8, (const char *)fbobj + 0x6e8, sizeof q6e8);
+                                memcpy(&q710, (const char *)fbobj + 0x710, sizeof q710);
+                                memcpy(&q6d8, (const char *)fbobj + 0x6d8, sizeof q6d8);
+                            }
                             snprintf(row, sizeof row,
                                      "%s tmr=0x%llx 78=0x%llx e0=0x%llx "
-                                     "c8=%u c0=0x%llx 39d=0x%02x",
+                                     "c8=%u c0=0x%llx 39d=0x%02x 370=%llu "
+                                     "6e0=%d 6e8=%d 710=0x%llx 6d8=0x%llx",
                                      why, (unsigned long long)tmr2,
                                      (unsigned long long)t78,
                                      (unsigned long long)te0,
                                      (unsigned)tc8, (unsigned long long)tc0,
-                                     (unsigned)b39d);
+                                     (unsigned)b39d,
+                                     (unsigned long long)r370,
+                                     q6e0 ? 1 : 0, q6e8 ? 1 : 0,
+                                     (unsigned long long)q710,
+                                     (unsigned long long)q6d8);
                             caller("d0", "h740-tmr", row);
                         }
                     }
@@ -3382,7 +3324,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H740");
+    caller("builder", "build", "H742");
     /* H272j: dump the menus synchronously here.  The queues flush once the
      * accelerator connection exists, so these lines survive even when the boot dies
      * before the first timer would have fired (191-215 s in the last two runs). */

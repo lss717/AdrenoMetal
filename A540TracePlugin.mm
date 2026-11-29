@@ -2787,6 +2787,33 @@ static void probe_display_frame(const char *why)
                                  "p5=%.20s p6=%.20s",
                                  why, pp[0], pp[1], pp[2], pp[3], pp[4], pp[5]);
                         caller("d0", "h735l-pool", row);
+                        /* H735m: the framework Open-fill chain.
+                         * IOMobileFramebufferOpen stores the displayed-
+                         * surface struct at fb+0x7c0/0x7c8 (str sites
+                         * 1b63d1804/1b63d1814); CopyLayerDisplayedSurface
+                         * then reads +0x380 list/+0x388 count from it.
+                         * fb+0x10 is the service object GetServiceObject
+                         * returns. Five passive words, each range-guarded. */
+                        uintptr_t svc = 0, o7c0 = 0, o7c8 = 0, l380 = 0;
+                        uint32_t c388 = 0xffffffffU;
+                        if (fbobj >= 0x10000 && (fbobj >> 40) < 0x200) {
+                            memcpy(&svc, (const char *)fbobj + 0x10, sizeof svc);
+                            memcpy(&o7c0, (const char *)fbobj + 0x7c0, sizeof o7c0);
+                            memcpy(&o7c8, (const char *)fbobj + 0x7c8, sizeof o7c8);
+                            uintptr_t base = o7c0 ? o7c0 : o7c8;
+                            if (base >= 0x10000 && (base >> 40) < 0x200) {
+                                memcpy(&l380, (const char *)base + 0x380, sizeof l380);
+                                memcpy(&c388, (const char *)base + 0x388, sizeof c388);
+                            }
+                        }
+                        snprintf(row, sizeof row,
+                                 "%s svc=0x%llx o7c0=0x%llx o7c8=0x%llx "
+                                 "list=0x%llx cnt=%u",
+                                 why, (unsigned long long)svc,
+                                 (unsigned long long)o7c0,
+                                 (unsigned long long)o7c8,
+                                 (unsigned long long)l380, (unsigned)c388);
+                        caller("d0", "h735m-open", row);
                     }
                 }
                 snprintf(row, sizeof row,

@@ -2647,6 +2647,34 @@ static void probe_display_frame(const char *why)
                              (s39d >> 1) & 1, tmr2 ? 1 : 0,
                              (unsigned)cw0, b0, b1, b2, b3, getpid());
                     caller("d0", "h735d-srv", row);
+                    /* H735g: the §496 tail gates - add_vsync_source is
+                     * PROVEN to have executed (its timer store at
+                     * IOMFBServer+0x300 is the only writer, tmr=1); the
+                     * stall sits inside its post-create chain, gated by
+                     * [srv+0x398] (set_vsync_enabled entry), [srv+0x39c]
+                     * (idempotence), [d+0x6c19]/[d+0x258]&0x1c00 (fb
+                     * delegate), the timing shmem [d+0x6530], and the
+                     * timer self-flag [timer+0xc9]. */
+                    uintptr_t d60 = 0, tsh = 0;
+                    uint8_t b398 = 0xff, b39c = 0xff, b6c19 = 0xff, tc9 = 0xff;
+                    uint16_t w258 = 0xffff;
+                    memcpy(&d60, (const char *)srv2 + 0x60, sizeof d60);
+                    if (d60 >= 0x10000 && (d60 >> 40) < 0x200) {
+                        memcpy(&b398, (const char *)srv2 + 0x398, sizeof b398);
+                        memcpy(&b39c, (const char *)srv2 + 0x39c, sizeof b39c);
+                        memcpy(&tsh, (const char *)d60 + 0x6530, sizeof tsh);
+                        memcpy(&b6c19, (const char *)d60 + 0x6c19, sizeof b6c19);
+                        memcpy(&w258, (const char *)d60 + 0x258, sizeof w258);
+                    }
+                    if (tmr2 >= 0x10000 && (tmr2 >> 40) < 0x200)
+                        memcpy(&tc9, (const char *)tmr2 + 0xc9, sizeof tc9);
+                    snprintf(row, sizeof row,
+                             "%s s398=%u s39c=%u tsh=%d c6c19=%u m258=0x%04x "
+                             "tc9=%u",
+                             why, (unsigned)b398, (unsigned)b39c,
+                             tsh ? 1 : 0, (unsigned)b6c19,
+                             (unsigned)(w258 & 0x1c00), (unsigned)tc9);
+                    caller("d0", "h735g-tail", row);
                 }
                 snprintf(row, sizeof row,
                          "%s hop=%d srv2=%d obj=0x%llx 2a1=0x%02x "

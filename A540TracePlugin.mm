@@ -2500,13 +2500,16 @@ static void probe_display_frame(const char *why)
                 uintptr_t s_nu = qb2 ? qb2 + (0x189509e40ULL - QVM2) : 0;
                 uintptr_t srv2 = 0, srvv = 0;
                 if (hop3 && s_en && s_nu) {
+                    const uintptr_t vlo2 = qb2 + (0x1e6916020ULL - QVM2);
+                    const uintptr_t vhi2 = vlo2 + 0x10000;
                     for (int k = 0; k < 10; ++k) {
                         uintptr_t w = 0;
                         memcpy(&w, (const char *)impl2 + k * 8, sizeof w);
-                        if (w < 0x10000 || (w >> 40) >= 0x200) continue;
+                        if (w < obj3 - 0x40000000UL || w > obj3 + 0x40000000UL)
+                            continue;
                         uintptr_t vv = 0;
                         memcpy(&vv, (const char *)w, sizeof vv);
-                        if (vv < 0x10000 || (vv >> 40) >= 0x200) continue;
+                        if (vv < vlo2 || vv >= vhi2) continue;
                         uintptr_t c0 = 0, b8 = 0;
                         memcpy(&c0, (const char *)vv + 0xc0, sizeof c0);
                         memcpy(&b8, (const char *)vv + 0xb8, sizeof b8);

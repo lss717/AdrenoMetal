@@ -36,6 +36,13 @@ const struct mach_header *_dyld_get_image_header(unsigned int);
 }
 #include <mach/mach.h>
 #include <signal.h>
+struct NativeDlInfo {
+    const char *dli_fname;
+    void *dli_fbase;
+    const char *dli_sname;
+    void *dli_saddr;
+};
+extern "C" int dladdr(const void *, struct NativeDlInfo *);
 #include <sys/stat.h>
 #include <fcntl.h>
 #ifndef O_NOFOLLOW
@@ -2987,6 +2994,97 @@ static void probe_display_frame(const char *why)
                                      (unsigned long long)q6d8);
                             caller("d0", "h740-tmr", row);
                         }
+                        /* H747c: BOUNDED metadata point-queries on the
+                         * census-already-alive objects only (gate
+                         * preference over full enumeration): the d0
+                         * window-server display object, the fb CF
+                         * object, and the plugin own queue stub as
+                         * POSITIVE CONTROL. Per probe: concrete class
+                         * + superclass + the real IMP (image+offset
+                         * via dladdr) of commit:/present:/newCommand
+                         * Buffer. No method replaced, no new thread,
+                         * once per boot; pre/post checkpoints bound
+                         * the blast radius. */
+                        {
+                            static int h747_done;
+                            if (!h747_done) {
+                                h747_done = 1;
+                                caller("h747", "pre", "start");
+                                Class pcls[3];
+                                const char *pnm[3] = { "d0", "fb",
+                                    "pluginq" };
+                                pcls[0] = Nil; /* obj3 is C++ (vptr); class probe skipped */
+                                pcls[1] = (fbobj >= 0x10000
+                                    && (fbobj >> 40) < 0x200)
+                                    ? object_getClass((__bridge id)(void *)(uintptr_t)fbobj)
+                                    : Nil;
+                                pcls[2] = gQueueInstance
+                                    ? object_getClass(gQueueInstance)
+                                    : Nil;
+                                for (int pi = 0; pi < 3; ++pi) {
+                                    char det[300];
+                                    int at;
+                                    Class c = pcls[pi];
+                                    at = snprintf(det, sizeof det,
+                                        "%s cls=%.48s sup=%.48s",
+                                        pnm[pi],
+                                        c ? class_getName(c) : "Nil",
+                                        (c && class_getSuperclass(c))
+                                            ? class_getName(
+                                                class_getSuperclass(c))
+                                            : "-");
+                                    if (!c) {
+                                        caller("h747", "probe", det);
+                                        continue;
+                                    }
+                                    SEL sels[3] = { @selector(commit),
+                                        @selector(present),
+                                        @selector(newCommandBuffer) };
+                                    const char *sn[3] = { "commit",
+                                        "present", "ncb" };
+                                    for (int mi = 0; mi < 3; ++mi) {
+                                        Method mm =
+                                            class_getInstanceMethod(c,
+                                                sels[mi]);
+                                        if (!mm) {
+                                            at += snprintf(det + at,
+                                                sizeof det - (size_t)at,
+                                                " %s=-", sn[mi]);
+                                            continue;
+                                        }
+                                        void *imp = (void *)
+                                            method_getImplementation(mm);
+                                        struct NativeDlInfo di;
+                                        if (imp && dladdr(imp, &di)
+                                            && di.dli_fbase)
+                                            at += snprintf(det + at,
+                                                sizeof det - (size_t)at,
+                                                " %s=+0x%lx@%.20s",
+                                                sn[mi],
+                                                (unsigned long)
+                                                    ((uintptr_t)imp
+                                                     - (uintptr_t)
+                                                        di.dli_fbase),
+                                                di.dli_fname
+                                                    ? (strrchr(
+                                                        di.dli_fname,
+                                                        (char)47)
+                                                        ? strrchr(
+                                                            di.dli_fname,
+                                                            (char)47)
+                                                            + 1
+                                                        : di.dli_fname)
+                                                    : "?");
+                                        else
+                                            at += snprintf(det + at,
+                                                sizeof det - (size_t)at,
+                                                " %s=?", sn[mi]);
+                                    }
+                                    caller("h747", "probe", det);
+                                }
+                                caller("h747", "post", "done");
+                            }
+                        }
                     }
                 }
                 snprintf(row, sizeof row,
@@ -3324,7 +3422,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H742");
+    caller("builder", "build", "H747");
     /* H272j: dump the menus synchronously here.  The queues flush once the
      * accelerator connection exists, so these lines survive even when the boot dies
      * before the first timer would have fired (191-215 s in the last two runs). */
@@ -3448,13 +3546,6 @@ static void schedule_display_probes(void)
  *  libobjc's throw preprocessor (first throw), Foundation's uncaught handler
  *  (exception escaped), and std::terminate/signal (fatal endpoint).  Every hook
  *  saves and calls the previous handler, and all stacks are fixed at 16 frames. */
-struct NativeDlInfo {
-    const char *dli_fname;
-    void *dli_fbase;
-    const char *dli_sname;
-    void *dli_saddr;
-};
-extern "C" int dladdr(const void *, struct NativeDlInfo *);
 
 static objc_exception_preprocessor gPreviousExceptionPreprocessor;
 static NSUncaughtExceptionHandler *gPreviousUncaughtExceptionHandler;

@@ -2460,6 +2460,103 @@ static void probe_display_frame(const char *why)
                          (unsigned)b39d, (b39d >> 1) & 1, tmr ? 1 : 0, getpid());
                 caller("d0", "h735c-srv", gate);
             }
+            /* H735d: self-contained extended walk + server discrimination.
+             * Server-class test is offline-proven on this image: the
+             * IOMFBServer vtable (symbol 0x1e691a8a0, stored vptr = +0x10)
+             * carries IOMFBServer::set_enabled at δ0xc0 and
+             * set_next_update at δ0xb8; Server::C2 stores (display, name)
+             * at +0x60/+0x68. A word w of the impl struct (the wrapper
+             * _initWithCADisplayServer: fills, per §491) whose vtable
+             * matches BOTH slots and whose [w+0x60] equals the IOMFBDisplay
+             * object proven by the four §490 slot matches, is THE bound
+             * server - every deref is guarded, no assumption beyond the
+             * getter-bytecode chain of §490. conn bytes 0..3 give the
+             * is_ready/isBlanked state word. */
+            {
+                uintptr_t impl2 = 0, xd = 0, obj3 = 0, conn3 = 0;
+                int hop3 = 0;
+                memcpy(&impl2, (const char *)(__bridge void *)d0 + 0x8, sizeof impl2);
+                if (impl2 && (impl2 >> 40) < 0x200) {
+                    memcpy(&xd, (const char *)impl2 + 0x40, sizeof xd);
+                    if (xd && (xd >> 40) < 0x200) {
+                        memcpy(&obj3, (const char *)xd + 0x60, sizeof obj3);
+                        if (obj3 && (obj3 >> 40) < 0x200) {
+                            hop3 = 1;
+                            memcpy(&conn3, (const char *)obj3 + 0x290, sizeof conn3);
+                        }
+                    }
+                }
+                uintptr_t qb2 = 0;
+                unsigned int nic2 = _dyld_image_count();
+                for (unsigned int ii = 0; ii < nic2; ++ii) {
+                    const char *nm2 = _dyld_get_image_name(ii);
+                    if (nm2 && strstr(nm2, "QuartzCore.framework/QuartzCore")) {
+                        qb2 = (uintptr_t)_dyld_get_image_header(ii);
+                        break;
+                    }
+                }
+                const uintptr_t QVM2 = 0x189429000ULL;
+                uintptr_t s_en = qb2 ? qb2 + (0x189510768ULL - QVM2) : 0;
+                uintptr_t s_nu = qb2 ? qb2 + (0x189509e40ULL - QVM2) : 0;
+                uintptr_t srv2 = 0, srvv = 0;
+                if (hop3 && s_en && s_nu) {
+                    for (int k = 0; k < 10; ++k) {
+                        uintptr_t w = 0;
+                        memcpy(&w, (const char *)impl2 + k * 8, sizeof w);
+                        if (!w || (w >> 40) >= 0x200) continue;
+                        uintptr_t vv = 0;
+                        memcpy(&vv, (const char *)w, sizeof vv);
+                        if (!vv || (vv >> 40) >= 0x200) continue;
+                        uintptr_t c0 = 0, b8 = 0;
+                        memcpy(&c0, (const char *)vv + 0xc0, sizeof c0);
+                        memcpy(&b8, (const char *)vv + 0xb8, sizeof b8);
+                        if (c0 == s_en && b8 == s_nu) {
+                            uintptr_t dd = 0;
+                            memcpy(&dd, (const char *)w + 0x60, sizeof dd);
+                            if (dd == obj3) { srv2 = w; srvv = vv; break; }
+                        }
+                    }
+                }
+                char row[320];
+                uint8_t bit2a1 = 0xff;
+                uintptr_t xname = 0, clist = 0;
+                if (hop3) {
+                    memcpy(&bit2a1, (const char *)obj3 + 0x2a1, sizeof bit2a1);
+                    memcpy(&xname, (const char *)xd + 0x68, sizeof xname);
+                    memcpy(&clist, (const char *)obj3 + 0x20, sizeof clist);
+                }
+                if (srv2) {
+                    uint8_t b0 = 0xff, b1 = 0xff, b2 = 0xff, b3 = 0xff;
+                    uint32_t cw0 = 0;
+                    uintptr_t tmr2 = 0;
+                    uint8_t s39d = 0xff;
+                    memcpy(&s39d, (const char *)srv2 + 0x39d, sizeof s39d);
+                    memcpy(&tmr2, (const char *)srv2 + 0x300, sizeof tmr2);
+                    if (conn3 && (conn3 >> 40) < 0x200) {
+                        memcpy(&b0, (const char *)conn3 + 0, 1);
+                        memcpy(&b1, (const char *)conn3 + 1, 1);
+                        memcpy(&b2, (const char *)conn3 + 2, 1);
+                        memcpy(&b3, (const char *)conn3 + 3, 1);
+                        memcpy(&cw0, (const char *)conn3, sizeof cw0);
+                    }
+                    snprintf(row, sizeof row,
+                             "%s srv=0x%llx svp=0x%llx b39d=0x%02x bit1=%d "
+                             "tmr=%d connw=0x%08x cb=%d/%d/%d/%d pid=%d",
+                             why, (unsigned long long)srv2,
+                             (unsigned long long)srvv, (unsigned)s39d,
+                             (s39d >> 1) & 1, tmr2 ? 1 : 0,
+                             (unsigned)cw0, b0, b1, b2, b3, getpid());
+                    caller("d0", "h735d-srv", row);
+                }
+                snprintf(row, sizeof row,
+                         "%s hop=%d srv2=%d obj=0x%llx 2a1=0x%02x "
+                         "oname=0x%llx clist=0x%llx",
+                         why, hop3, srv2 ? 1 : 0,
+                         (unsigned long long)obj3, (unsigned)bit2a1,
+                         (unsigned long long)xname,
+                         (unsigned long long)clist);
+                caller("d0", "h735d-ctx", row);
+            }
             /* H292: the display has no context while two exist.  Describe each one:
              * its id, client port, layer class, layer bounds, sublayer count and whether
              * the layer already carries contents.  Read-only. */

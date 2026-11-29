@@ -709,6 +709,43 @@ static void trace_disp_set_updcb(id self, SEL selector, void *blk)
              getpid(), getprogname() ? getprogname() : "?");
     caller("srv", "h735g", detail);
 }
+/* H735i: address -> owning image+offset using only the _dyld image list.
+ * Parses each image's mach header segments manually (no new includes);
+ * safe because headers are mapped readable. Used to name the three QC
+ * call-site islands that hand the framebuffer object to its query API. */
+static const char *h735i_img_of(uintptr_t a, char *buf, size_t cap)
+{
+    unsigned int n = _dyld_image_count();
+    for (unsigned int i = 0; i < n; ++i) {
+        const unsigned char *h = (const unsigned char *)_dyld_get_image_header(i);
+        if (!h) continue;
+        if (*(const unsigned int *)(h) != 0xfeedfacfU) continue;
+        uint32_t ncmds = *(const uint32_t *)(h + 16);
+        uintptr_t base = (uintptr_t)h;
+        uintptr_t span = 0;
+        const unsigned char *lc = h + 32;
+        for (uint32_t c = 0; c < ncmds; ++c) {
+            uint32_t cmd = *(const uint32_t *)(lc);
+            uint32_t sz  = *(const uint32_t *)(lc + 4);
+            if (sz < 8) break;
+            if (cmd == 0x19U) { /* LC_SEGMENT_64 */
+                uintptr_t va = *(const uint64_t *)(lc + 24);
+                uint64_t vs  = *(const uint64_t *)(lc + 32);
+                if (va + vs > span) span = va + vs;
+            }
+            lc += sz;
+        }
+        if (a >= base && a < base + span) {
+            const char *nm = _dyld_get_image_name(i);
+            const char *sl = nm ? strrchr(nm, '/') : NULL;
+            snprintf(buf, cap, "%.44s+0x%llx", sl ? sl + 1 : (nm ? nm : "?"),
+                     (unsigned long long)(a - base));
+            return buf;
+        }
+    }
+    snprintf(buf, cap, "unmapped");
+    return buf;
+}
 static void install_server_ca_event_hooks(void)
 {
     Class context = NSClassFromString(@"CAContext");
@@ -2681,14 +2718,41 @@ static void probe_display_frame(const char *why)
                                  (unsigned long long)fbobj);
                         fbcls = fbbuf;
                     }
+                    const char *cft = "-";
+                    char cfbuf[48];
+                    char i1[80], i2[80], i3[80];
+                    if (fbobj >= 0x10000 && (fbobj >> 40) < 0x200) {
+                        @try {
+                            NSString *ds = CFBridgingRelease(
+                                CFCopyTypeIDDescription(CFGetTypeID(
+                                    (CFTypeRef)(void *)(uintptr_t)fbobj)));
+                            const char *cs = ds ? [ds UTF8String] : NULL;
+                            if (cs) {
+                                snprintf(cfbuf, sizeof cfbuf, "%.40s", cs);
+                                cft = cfbuf;
+                            }
+                        } @catch (id e) { cft = "!exc"; }
+                    }
+                    if (qb2) {
+                        h735i_img_of(qb2 + (0x18da804e8ULL - QVM2), i1, sizeof i1);
+                        h735i_img_of(qb2 + (0x18da805f0ULL - QVM2), i2, sizeof i2);
+                        h735i_img_of(qb2 + (0x18da8083cULL - QVM2), i3, sizeof i3);
+                    } else {
+                        snprintf(i1, sizeof i1, "noqb");
+                        snprintf(i2, sizeof i2, "noqb");
+                        snprintf(i3, sizeof i3, "noqb");
+                    }
                     snprintf(row, sizeof row,
-                             "%s s398=%u s39c=%u tsh=%d c6c19=%u m258=0x%04x "
-                             "tc9=%d fb=0x%llx fbcls=%.46s",
+                             "%s s=%u/%u tsh=%d m258=0x%04x c6c19=%u tc9=%d "
+                             "fb=0x%llx fbcls=%.24s cf=%.40s",
                              why, (unsigned)b398, (unsigned)b39c,
-                             tsh ? 1 : 0, (unsigned)b6c19,
-                             (unsigned)(w258 & 0x1c00), (int)tc9,
-                             (unsigned long long)fbobj, fbcls);
-                    caller("d0", "h735h-tail", row);
+                             tsh ? 1 : 0, (unsigned)(w258 & 0x1c00),
+                             (unsigned)b6c19, (int)tc9,
+                             (unsigned long long)fbobj, fbcls, cft);
+                    caller("d0", "h735i-tail", row);
+                    snprintf(row, sizeof row, "%s is1=%.56s is2=%.56s is3=%.56s",
+                             why, i1, i2, i3);
+                    caller("d0", "h735i-isl", row);
                 }
                 snprintf(row, sizeof row,
                          "%s hop=%d srv2=%d obj=0x%llx 2a1=0x%02x "

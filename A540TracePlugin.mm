@@ -3014,6 +3014,37 @@ static void probe_display_frame(const char *why)
                                      (unsigned long long)h738_hits5d0);
                             caller("d0", "h739-rls", row);
                         }
+                        /* H740: five passive words separating the two
+                         * remaining display-timer hypotheses.
+                         * CADisplayTimerAddToRunLoop arms ONLY when
+                         * vtable+0x180(srv) yields a runloop and mode is
+                         * set; on arm it writes deadline [timer+0xe0],
+                         * toggles [timer+0xc8] around mk_timer_arm_leeway,
+                         * holds the mk_timer port name at [timer+0x78],
+                         * posts [timer+0xc0] after attach;
+                         * [srv+0x39d] bit1 selects timer vs Enable branch.
+                         * Zero calls, zero writes. */
+                        {
+                            uintptr_t t78 = 0, tc0 = 0, te0 = 0;
+                            uint8_t tc8 = 0xff, b39d = 0xff;
+                            if (tmr2 >= 0x10000 && (tmr2 >> 40) < 0x200) {
+                                memcpy(&t78, (const char *)tmr2 + 0x78, sizeof t78);
+                                memcpy(&tc0, (const char *)tmr2 + 0xc0, sizeof tc0);
+                                memcpy(&te0, (const char *)tmr2 + 0xe0, sizeof te0);
+                                memcpy(&tc8, (const char *)tmr2 + 0xc8, sizeof tc8);
+                            }
+                            if (srv2 >= 0x10000 && (srv2 >> 40) < 0x200)
+                                memcpy(&b39d, (const char *)srv2 + 0x39d, sizeof b39d);
+                            snprintf(row, sizeof row,
+                                     "%s tmr=0x%llx 78=0x%llx e0=0x%llx "
+                                     "c8=%u c0=0x%llx 39d=0x%02x",
+                                     why, (unsigned long long)tmr2,
+                                     (unsigned long long)t78,
+                                     (unsigned long long)te0,
+                                     (unsigned)tc8, (unsigned long long)tc0,
+                                     (unsigned)b39d);
+                            caller("d0", "h740-tmr", row);
+                        }
                     }
                 }
                 snprintf(row, sizeof row,
@@ -3351,7 +3382,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H739");
+    caller("builder", "build", "H740");
     /* H272j: dump the menus synchronously here.  The queues flush once the
      * accelerator connection exists, so these lines survive even when the boot dies
      * before the first timer would have fired (191-215 s in the last two runs). */

@@ -709,42 +709,35 @@ static void trace_disp_set_updcb(id self, SEL selector, void *blk)
              getpid(), getprogname() ? getprogname() : "?");
     caller("srv", "h735g", detail);
 }
-/* H735i: address -> owning image+offset using only the _dyld image list.
- * Parses each image's mach header segments manually (no new includes);
- * safe because headers are mapped readable. Used to name the three QC
- * call-site islands that hand the framebuffer object to its query API. */
-static const char *h735i_img_of(uintptr_t a, char *buf, size_t cap)
+/* H735j: decode one stub-island at a runtime address: br-x16 template
+ * + adrp base, then either add (direct target) or ldr (GOT slot read).
+ * Returns the raw target; *kind 1=direct 2=got. Same encoding the offline
+ * dsc-work stubres.py validates. */
+static uintptr_t h735j_decode(uintptr_t va, int *kind)
 {
-    unsigned int n = _dyld_image_count();
-    for (unsigned int i = 0; i < n; ++i) {
-        const unsigned char *h = (const unsigned char *)_dyld_get_image_header(i);
-        if (!h) continue;
-        if (*(const unsigned int *)(h) != 0xfeedfacfU) continue;
-        uint32_t ncmds = *(const uint32_t *)(h + 16);
-        uintptr_t base = (uintptr_t)h;
-        uintptr_t span = 0;
-        const unsigned char *lc = h + 32;
-        for (uint32_t c = 0; c < ncmds; ++c) {
-            uint32_t cmd = *(const uint32_t *)(lc);
-            uint32_t sz  = *(const uint32_t *)(lc + 4);
-            if (sz < 8) break;
-            if (cmd == 0x19U) { /* LC_SEGMENT_64 */
-                uintptr_t va = *(const uint64_t *)(lc + 24);
-                uint64_t vs  = *(const uint64_t *)(lc + 32);
-                if (va + vs > span) span = va + vs;
-            }
-            lc += sz;
-        }
-        if (a >= base && a < base + span) {
-            const char *nm = _dyld_get_image_name(i);
-            const char *sl = nm ? strrchr(nm, '/') : NULL;
-            snprintf(buf, cap, "%.44s+0x%llx", sl ? sl + 1 : (nm ? nm : "?"),
-                     (unsigned long long)(a - base));
-            return buf;
-        }
+    *kind = 0;
+    if (va < 0x1000 || (va >> 48) >= 0x200) return 0;
+    const uint32_t *ins = (const uint32_t *)va;
+    uint32_t i0 = ins[0], i1 = ins[1], i2 = ins[2];
+    if ((i2 & 0xFFFFFC1FU) != 0xD61F0000U) return 0;
+    if ((i0 & 0x9F00001FU) != 0x90000010U) return 0;
+    unsigned immlo = (i0 >> 29) & 3U, immhi = (i0 >> 5) & 0x7FFFFU;
+    long imm = (long)((immhi << 2) | immlo);
+    if (imm & (1L << 20)) imm -= (1L << 21);
+    uintptr_t page = (va & ~(uintptr_t)0xFFF) + ((uintptr_t)imm << 12);
+    if ((i1 & 0xFFC003FFU) == 0x91000210U) {
+        unsigned imm12 = (i1 >> 10) & 0xFFFU, sh = (i1 >> 22) & 1U;
+        *kind = 1;
+        return page + ((uintptr_t)imm12 << (sh ? 12 : 0));
     }
-    snprintf(buf, cap, "unmapped");
-    return buf;
+    if ((i1 & 0xFFC003FFU) == 0xF9400210U) {
+        unsigned imm12 = (i1 >> 10) & 0xFFFU;
+        uintptr_t slot = page + (uintptr_t)imm12 * 8U;
+        if (slot < 0x1000 || (slot >> 48) >= 0x200) return 0;
+        *kind = 2;
+        return (uintptr_t)(*(const uint64_t *)slot);
+    }
+    return 0;
 }
 static void install_server_ca_event_hooks(void)
 {
@@ -2734,9 +2727,17 @@ static void probe_display_frame(const char *why)
                         } @catch (id e) { cft = "!exc"; }
                     }
                     if (qb2) {
-                        h735i_img_of(qb2 + (0x18da804e8ULL - QVM2), i1, sizeof i1);
-                        h735i_img_of(qb2 + (0x18da805f0ULL - QVM2), i2, sizeof i2);
-                        h735i_img_of(qb2 + (0x18da8083cULL - QVM2), i3, sizeof i3);
+                        int k1 = 0, k2 = 0, k3 = 0;
+                        uintptr_t slide = qb2 - QVM2;
+                        uintptr_t t1 = h735j_decode(qb2 + (0x18da804e8ULL - QVM2), &k1);
+                        uintptr_t t2 = h735j_decode(qb2 + (0x18da805f0ULL - QVM2), &k2);
+                        uintptr_t t3 = h735j_decode(qb2 + (0x18da8083cULL - QVM2), &k3);
+                        snprintf(i1, sizeof i1, "k%d:0x%llx", k1,
+                                 (unsigned long long)(t1 ? t1 - slide : 0));
+                        snprintf(i2, sizeof i2, "k%d:0x%llx", k2,
+                                 (unsigned long long)(t2 ? t2 - slide : 0));
+                        snprintf(i3, sizeof i3, "k%d:0x%llx", k3,
+                                 (unsigned long long)(t3 ? t3 - slide : 0));
                     } else {
                         snprintf(i1, sizeof i1, "noqb");
                         snprintf(i2, sizeof i2, "noqb");
@@ -2752,7 +2753,7 @@ static void probe_display_frame(const char *why)
                     caller("d0", "h735i-tail", row);
                     snprintf(row, sizeof row, "%s is1=%.56s is2=%.56s is3=%.56s",
                              why, i1, i2, i3);
-                    caller("d0", "h735i-isl", row);
+                    caller("d0", "h735j-isl", row);
                 }
                 snprintf(row, sizeof row,
                          "%s hop=%d srv2=%d obj=0x%llx 2a1=0x%02x "

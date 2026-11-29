@@ -623,6 +623,92 @@ static void trace_disp_add_frame_ts(id self, SEL selector, double t)
     h733_disp_line("addFrameTs", t, self);
 }
 
+/* H735g: enable-path timing probes (STATUS 496). The registration stall
+ * narrows to "at the moment bb drives the display-enable path, is
+ * [iomfb+0x248] still unbound, and does anything retry after it binds".
+ * Three CAWindowServerDisplay ObjC entries are wrapped forward-first and
+ * sample the §490-proven chain (impl -> disp -> iomfb, all bounded) on
+ * entry and on return: powerStateDidChange: (the power/enable driver),
+ * setBlanked: (the blank-state driver, pre-samples the blank byte that
+ * the H735c gate row saw stuck at 1), setUpdateRequestCallback: (the
+ * sole writer of the scheduler callback the H733/H734 census never
+ * observed - a single row here settles whether bb ever wires it).
+ * Encodings are recorded by the h735g-hooks line; a missing method is
+ * a coverage statement. Capped, read-only besides the forward. */
+static IMP gDispPowerChanged;
+static IMP gDispSetBlanked;
+static IMP gDispSetUpdCb;
+static unsigned gPowerEvents;
+static unsigned gBlankEvents;
+static unsigned gUpdcbEvents;
+static unsigned gUpdcbBlocks;
+
+static void h735g_chain(id self, char *out, size_t cap, const char *stage)
+{
+    uintptr_t impl = 0, disp = 0, d = 0, p248 = 0, fb = 0;
+    uint8_t b6bcd = 0xff, cb1 = 0xff;
+    memcpy(&impl, (const char *)(__bridge void *)self + 8, sizeof impl);
+    if (impl >= 0x10000 && (impl >> 40) < 0x200) {
+        memcpy(&disp, (const char *)impl + 0x40, sizeof disp);
+    }
+    if (disp >= 0x10000 && (disp >> 40) < 0x200) {
+        memcpy(&d, (const char *)disp + 0x60, sizeof d);
+    }
+    if (d >= 0x10000 && (d >> 40) < 0x200) {
+        memcpy(&p248, (const char *)d + 0x248, sizeof p248);
+        memcpy(&b6bcd, (const char *)d + 0x6bcd, sizeof b6bcd);
+        memcpy(&fb, (const char *)d + 0x6378, sizeof fb);
+        uintptr_t conn = 0;
+        memcpy(&conn, (const char *)d + 0x290, sizeof conn);
+        if (conn >= 0x10000 && (conn >> 40) < 0x200)
+            memcpy(&cb1, (const char *)conn + 1, sizeof cb1);
+    }
+    snprintf(out, cap, "%s 248=%d 6bcd=%u cb1=%u fb=%d pid=%d", stage,
+             p248 ? 1 : 0, (unsigned)b6bcd, (unsigned)cb1, fb ? 1 : 0,
+             getpid());
+}
+
+static void trace_disp_power_changed(id self, SEL selector, void *arg)
+{
+    char pre[120], post[120];
+    h735g_chain(self, pre, sizeof pre, "pre");
+    ((void (*)(id, SEL, void *))gDispPowerChanged)(self, selector, arg);
+    h735g_chain(self, post, sizeof post, "post");
+    if (gPowerEvents >= 12) return;
+    ++gPowerEvents;
+    char detail[300];
+    snprintf(detail, sizeof detail, "power n=%u %s %s", gPowerEvents, pre, post);
+    caller("srv", "h735g", detail);
+}
+
+static void trace_disp_set_blank(id self, SEL selector, void *arg)
+{
+    char pre[120], post[120];
+    h735g_chain(self, pre, sizeof pre, "pre");
+    ((void (*)(id, SEL, void *))gDispSetBlanked)(self, selector, arg);
+    h735g_chain(self, post, sizeof post, "post");
+    if (gBlankEvents >= 12) return;
+    ++gBlankEvents;
+    int blankArg = (int)((uintptr_t)arg & 0xff);
+    char detail[300];
+    snprintf(detail, sizeof detail, "blank n=%u arg=%d %s %s", gBlankEvents,
+             blankArg, pre, post);
+    caller("srv", "h735g", detail);
+}
+
+static void trace_disp_set_updcb(id self, SEL selector, void *blk)
+{
+    ((void (*)(id, SEL, void *))gDispSetUpdCb)(self, selector, blk);
+    if (gUpdcbEvents >= 8) return;
+    ++gUpdcbEvents;
+    ++gUpdcbBlocks;
+    char detail[200];
+    snprintf(detail, sizeof detail,
+             "updcb n=%u blk=%d cls=%s owner=%d/%s", gUpdcbEvents,
+             blk ? 1 : 0, blk ? object_getClassName((__bridge id)blk) : "-",
+             getpid(), getprogname() ? getprogname() : "?");
+    caller("srv", "h735g", detail);
+}
 static void install_server_ca_event_hooks(void)
 {
     Class context = NSClassFromString(@"CAContext");
@@ -664,10 +750,21 @@ static void install_server_ca_event_hooks(void)
                 (IMP) trace_disp_add_frame_ts, &gServerDisplayAddFrameTs);
         }
     }
-    char hdetail[200];
+    const bool dispPower = install_trace_instance_hook(
+        display, "powerStateDidChange:", (IMP) trace_disp_power_changed,
+        &gDispPowerChanged);
+    const bool dispBlank = install_trace_instance_hook(
+        display, "setBlanked:", (IMP) trace_disp_set_blank,
+        &gDispSetBlanked);
+    const bool dispUpdcb = install_trace_instance_hook(
+        display, "setUpdateRequestCallback:", (IMP) trace_disp_set_updcb,
+        &gDispSetUpdCb);
+    char hdetail[260];
     snprintf(hdetail, sizeof hdetail,
-             "render enc=%.16s hooked=%d addTs enc=%.16s hooked=%d display=%d",
-             encRt, rtHooked ? 1 : 0, encTs, tsHooked ? 1 : 0, display ? 1 : 0);
+             "render enc=%.16s hooked=%d addTs enc=%.16s hooked=%d display=%d "
+             "power=%d blank=%d updcb=%d",
+             encRt, rtHooked ? 1 : 0, encTs, tsHooked ? 1 : 0, display ? 1 : 0,
+             dispPower ? 1 : 0, dispBlank ? 1 : 0, dispUpdcb ? 1 : 0);
     caller("srv", "h733-enc", hdetail);
     char detail[180];
     snprintf(detail, sizeof detail,

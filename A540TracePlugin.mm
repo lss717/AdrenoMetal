@@ -2315,13 +2315,22 @@ static void probe_display_frame(const char *why)
                         mainD = ((id (*)(id, SEL)) objc_msgSend)(cadC,
                             @selector(mainDisplay));
                 } @catch (id exception) { /* nils stand as coverage */ }
-                char ident[200];
+                /* H734b: settle whether mainDisplay is the same physical
+                 * display under a different wrapper: compare its own
+                 * displayId and name against the server-keyed object. */
+                const uint32_t mainId = mainD ? observer_u32(mainD, "displayId", 0xdeadbeefU) : 0U;
+                id mainNameObj = mainD ? observer_object(mainD, "name") : nil;
+                const char *mainName = (mainNameObj != nil &&
+                    [(NSObject *)mainNameObj isKindOfClass:[NSString class]])
+                        ? [(NSString *)mainNameObj UTF8String] : "-";
+                char ident[260];
                 snprintf(ident, sizeof ident,
-                         "%s byId=%d enc=%.12s is_d0=%d main=%d main_is_d0=%d id=0x%x pid=%d",
+                         "%s byId=%d enc=%.12s is_d0=%d main=%d main_is_d0=%d mainid=0x%x mainname=%.31s id=0x%x pid=%d",
                          why, byId ? 1 : 0, encById ? encById : "-",
                          (byId && byId == d0) ? 1 : 0,
                          mainD ? 1 : 0,
                          (mainD && mainD == d0) ? 1 : 0,
+                         mainId, mainName,
                          d0id, getpid());
                 caller("srv", "h734-identity", ident);
             }

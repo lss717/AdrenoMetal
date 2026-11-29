@@ -2907,6 +2907,39 @@ static void probe_display_frame(const char *why)
                                      (unsigned long long)(t6 ? t6 - sl : 0));
                             caller("d0", "h736-cap", row);
                         }
+                        /* H737: passive dispatcher-variant census on the
+                         * verified fb object only.  The Enable/Disable/
+                         * SetIdleBufferEvent wrappers tail-branch through
+                         * [fb+0x8d8/0x8e0/0x8e8]; IOMobileFramebufferOpen
+                         * installs EITHER the benchmark block
+                         * (0x1b63d5be0/be8/c00) OR the kern block
+                         * (0x1b63d63d0/6450/64d4, kern_EnableNotifications
+                         * = the real IOConnect selector-72 sender).
+                         * Also read the two bc-library prerequisites from
+                         * the SetBrightnessControlCallback gate.  No call,
+                         * no write: five passive range-guarded words. */
+                        {
+                            uintptr_t v838 = 0, v840 = 0, v8d8 = 0, v8e0 = 0, v8e8 = 0;
+                            if (fbobj >= 0x10000 && (fbobj >> 40) < 0x200) {
+                                memcpy(&v838, (const char *)fbobj + 0x838, sizeof v838);
+                                memcpy(&v840, (const char *)fbobj + 0x840, sizeof v840);
+                                memcpy(&v8d8, (const char *)fbobj + 0x8d8, sizeof v8d8);
+                                memcpy(&v8e0, (const char *)fbobj + 0x8e0, sizeof v8e0);
+                                memcpy(&v8e8, (const char *)fbobj + 0x8e8, sizeof v8e8);
+                            }
+                            snprintf(row, sizeof row,
+                                     "%s fb=0x%llx 838=%d 840=%d "
+                                     "8d8c=0x%llx 8e0c=0x%llx 8e8c=0x%llx "
+                                     "kern=%d bench=%d",
+                                     why, (unsigned long long)fbobj,
+                                     v838 ? 1 : 0, v840 ? 1 : 0,
+                                     (unsigned long long)(v8d8 ? v8d8 - sl : 0),
+                                     (unsigned long long)(v8e0 ? v8e0 - sl : 0),
+                                     (unsigned long long)(v8e8 ? v8e8 - sl : 0),
+                                     (v8e0 && (v8e0 - sl) == 0x1b63d6450ULL) ? 1 : 0,
+                                     (v8e0 && (v8e0 - sl) == 0x1b63d5be8ULL) ? 1 : 0);
+                            caller("d0", "h737-dsp", row);
+                        }
                     }
                 }
                 snprintf(row, sizeof row,
@@ -3244,7 +3277,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H736");
+    caller("builder", "build", "H737");
     /* H272j: dump the menus synchronously here.  The queues flush once the
      * accelerator connection exists, so these lines survive even when the boot dies
      * before the first timer would have fired (191-215 s in the last two runs). */

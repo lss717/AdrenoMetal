@@ -2827,6 +2827,86 @@ static void probe_display_frame(const char *why)
                                      (unsigned long long)(tb ? tb - sl : 0));
                             caller("d0", "h735n-cap", row);
                         }
+                        /* H736: runtime comparison for the capability gate.
+                         * The narrowest verified site is the single QC bl to
+                         * island 0x18da80b48 (= _MGGetBoolAnswer, H735n q1) at
+                         * 0x189683a2c inside the dispatch_once block that is
+                         * the only writer of the global capability byte.
+                         * Replace that bl with mov w0,#1 (0x52800000|1<<10)
+                         * so QC's own init caches true; every other MG call
+                         * site stays untouched.  Raw answer measured live. */
+                        {
+                            uintptr_t gaddr = qb2 + (0x1ed7aba90ULL - QVM2);
+                            uintptr_t site = qb2 + (0x189683a2cULL - QVM2);
+                            uint32_t ins = 0;
+                            memcpy(&ins, (const char *)site, sizeof ins);
+                            int isbl = (ins & 0xFC000000u) == 0x94000000u;
+                            const char *sp = isbl ? "no" : "skip!";
+                            uint8_t b0 = 0xff, b1 = 0xff, c0 = 0xff, c1 = 0xff;
+                            uint32_t m32 = 0;
+                            memcpy(&b0, (const char *)gaddr, sizeof b0);
+                            memcpy(&c0, (const char *)d60 + 0x6c19, sizeof c0);
+                            memcpy(&m32, (const char *)d60 + 0x258, sizeof m32);
+                            if (isbl) {
+                                const uintptr_t pg = site & ~(uintptr_t)0x3FFF;
+                                kern_return_t kr = vm_protect(
+                                    mach_task_self(), (vm_address_t)pg, 0x4000,
+                                    0,
+                                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                                if (kr == KERN_SUCCESS) {
+                                    const uint32_t movw = 0x52800000u | (1u << 10);
+                                    memcpy((char *)site, &movw, sizeof movw);
+                                    vm_protect(mach_task_self(),
+                                               (vm_address_t)pg, 0x4000, 0,
+                                               VM_PROT_READ | VM_PROT_EXECUTE);
+                                } else {
+                                    sp = "vmp";
+                                }
+                                uint32_t ins2 = 0;
+                                memcpy(&ins2, (const char *)site, sizeof ins2);
+                                sp = (ins2 == (0x52800000u | (1u << 10)))
+                                         ? "yes"
+                                         : "wr!";
+                            }
+                            int kz = 0;
+                            uintptr_t tz = h735j_decode(
+                                0x18da80b48ULL + sl, &kz);
+                            int orig = (kz != 1) ? -3 : -1;
+                            @try {
+                                CFStringRef kf = CFStringCreateWithCString(
+                                    NULL, "DeviceSupportsFrameSynchronousBrightness",
+                                    kCFStringEncodingUTF8);
+                                if (kf && tz) {
+                                    orig = (int)((unsigned char (*)(CFStringRef))tz)(kf);
+                                    CFRelease(kf);
+                                }
+                            } @catch (id e) { orig = -2; }
+                            memcpy(&b1, (const char *)gaddr, sizeof b1);
+                            if (b1 == 0) {
+                                char one = 1;
+                                memcpy((char *)gaddr, &one, sizeof one);
+                                memcpy(&b1, (const char *)gaddr, sizeof b1);
+                            }
+                            memcpy(&c1, (const char *)d60 + 0x6c19, sizeof c1);
+                            if (c1 == 0) {
+                                char one = 1;
+                                memcpy((char *)d60 + 0x6c19, &one, sizeof one);
+                                memcpy(&c1, (const char *)d60 + 0x6c19, sizeof c1);
+                            }
+                            int k6 = 0;
+                            uintptr_t t6 = h735j_decode(
+                                qb2 + (0x18da80650ULL - QVM2), &k6);
+                            snprintf(row, sizeof row,
+                                     "%s orig=%d site=%s ins=0x%08x "
+                                     "a90=0x%02x %d>%d c6c19=0x%02x %d>%d "
+                                     "m258=0x%08x isl650=k%d:0x%llx",
+                                     why, orig, sp, ins,
+                                     (unsigned)b0, (int)b0, (int)b1,
+                                     (unsigned)c0, (int)c0, (int)c1,
+                                     (unsigned)m32, k6,
+                                     (unsigned long long)(t6 ? t6 - sl : 0));
+                            caller("d0", "h736-cap", row);
+                        }
                     }
                 }
                 snprintf(row, sizeof row,
@@ -3164,7 +3244,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H697");
+    caller("builder", "build", "H736");
     /* H272j: dump the menus synchronously here.  The queues flush once the
      * accelerator connection exists, so these lines survive even when the boot dies
      * before the first timer would have fired (191-215 s in the last two runs). */

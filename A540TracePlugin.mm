@@ -3081,6 +3081,54 @@ static void probe_display_frame(const char *why)
                                                 " %s=?", sn[mi]);
                                     }
                                     caller("h747", "probe", det);
+                                    char edet[220];
+                                    int eat = snprintf(edet, sizeof edet,
+                                        "%s:", pnm[pi]);
+                                    for (int mi = 0; mi < 3; ++mi) {
+                                        Method mm2 =
+                                            class_getInstanceMethod(c,
+                                                sels[mi]);
+                                        const char *te = mm2
+                                            ? method_getTypeEncoding(mm2)
+                                            : NULL;
+                                        eat += snprintf(edet + (eat > 0 ? eat : 0),
+                                            sizeof edet - (size_t)(eat > 0 ? eat : 0),
+                                            " %s=%.10s", sn[mi],
+                                            te ? te : "-");
+                                    }
+                                    caller("h747", "enc", edet);
+                                }
+                                {
+                                    void *h = dlopen(
+                                        "/System/Library/Frameworks/IOSurface.framework/IOSurface",
+                                        1);
+                                    unsigned long tidv = 0;
+                                    uint32_t sidv = 0;
+                                    int ok = 0;
+                                    if (h) {
+                                        unsigned long (*gt)(void) =
+                                            (unsigned long(*)(void))
+                                                dlsym(h, "IOSurfaceGetTypeID");
+                                        unsigned (*gi)(const void*) =
+                                            (unsigned(*)(const void*))
+                                                dlsym(h, "IOSurfaceGetID");
+                                        if (gt && gi && fbobj >= 0x10000
+                                            && (fbobj >> 40) < 0x200) {
+                                            tidv = gt();
+                                            if (CFGetTypeID((CFTypeRef)
+                                                (void *)(uintptr_t)fbobj)
+                                                == (CFTypeID)tidv) {
+                                                sidv = gi((const void*)
+                                                    (uintptr_t)fbobj);
+                                                ok = 1;
+                                            }
+                                        }
+                                    }
+                                    char sd[120];
+                                    snprintf(sd, sizeof sd,
+                                        "fb tid=%lu match=%d id=%u",
+                                        tidv, ok, sidv);
+                                    caller("h747", "sid", sd);
                                 }
                                 caller("h747", "post", "done");
                             }

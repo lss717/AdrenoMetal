@@ -3857,7 +3857,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H756");
+    caller("builder", "build", "H757");
     /* H752 OBSERVATION ONLY: runtime ABI audit of the display-link classes.
      * Static QC metadata was unreadable through chained fixups and the two
      * frame-time selector strings behaved dead (responds=0/0 on d0, §579), so
@@ -3998,6 +3998,34 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
                 caller("h756", "serverIfRunning", gb);
             }
             if (cms) free(cms);
+        }
+        /* H757 READ-ONLY INVENTORY: the wiring caller-side surface. Timeline says bb boots 164 s,
+         * d0 exists by ~358 s (hook install), so early pre-hook wiring cannot be ruled out by hook
+         * zeros alone; the getter census (NULL late) does cover it, provided the getter reads the
+         * real store. Inventory CAWindowServer(+Impl), CAWindowServerDisplay(+Impl), CARenderServer
+         * instance+metaclass method tables and mark setter/getter presence per class. No hooks, no
+         * writes beyond the existing H754/H755/H756 installs. */
+        static const char *h757Classes[] = {"CAWindowServerImpl", "CAWindowServerDisplayImpl",
+                                            "CARenderServer", "CAWindowServerDisplay"};
+        for (int ki = 0; ki < 4; ++ki) {
+            Class kc = objc_getClass(h757Classes[ki]);
+            if (!kc) { caller("h757", h757Classes[ki], "cls-missing"); continue; }
+            unsigned kn = 0;
+            Method *km = class_copyMethodList(kc, &kn);
+            int hasSet = 0, hasGet = 0, hasCad = 0;
+            for (unsigned i = 0; km && i < kn; ++i) {
+                const char *sn = sel_getName(method_getName(km[i]));
+                if (!sn) continue;
+                if (!strcmp(sn, "setUpdateRequestCallback:")) hasSet = 1;
+                if (!strcmp(sn, "updateRequestCallback")) hasGet = 1;
+                if (!strcmp(sn, "setCadisplay:")) hasCad = 1;
+            }
+            if (km) free(km);
+            char fb[160];
+            snprintf(fb, sizeof fb, "cls own=%u updset=%d updget=%d cadisplay=%d",
+                     kn, hasSet, hasGet, hasCad);
+            caller("h757", h757Classes[ki], fb);
+            h755_dump_list(h757Classes[ki], kc, false);
         }
     }
     /* H272j: dump the menus synchronously here.  The queues flush once the

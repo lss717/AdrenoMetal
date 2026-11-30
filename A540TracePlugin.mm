@@ -596,6 +596,44 @@ static void trace_server_context_layer(id self, SEL selector, id layer)
              contents ? object_getClassName(contents) : "-", sublayers,
              getpid(), getprogname() ? getprogname() : "?");
     caller("srv", "event_context_layer", detail);
+    /* H747H: cover-arrival gate on the RIGHT channel. H747E2/H747F/H747G proved
+     * the secure context attaches via -setObject:forSlot:/context-layer events
+     * (event_context_layer rows) and NEVER via the early pair's
+     * event_layer_commit ctx set, so the H747G "5th committing ctx" gate cannot
+     * fire (registered trigger miss). Here: first FOUR distinct context-layer
+     * ids form the early set; any FIFTH distinct id opens the cover window once
+     * (re-arms cls/surf), and each NEW-id attach walks the just-attached root
+     * layer IN PLACE (walk3#1-8). Same-forwarded state, bounded, read-only. */
+    {
+        static uint32_t ectx[4];
+        static unsigned ectxn;
+        static bool copened;
+        static unsigned cw3;
+        bool seen=false;
+        for (unsigned q=0;q<ectxn;++q) if (ectx[q]==contextId) {seen=true;break;}
+        if (!seen && ectxn<4) { ectx[ectxn++]=contextId; }
+        else if (!seen) {
+            if (!copened) {
+                copened=true; gH747ClsSeen=0; gH747SurfSeen=0; cw3=0;
+                char gd[120];
+                snprintf(gd, sizeof gd,
+                    "opened2 ctx=0x%x display=0x%x lcls=%.20s",
+                    contextId, displayId,
+                    layer ? object_getClassName(layer) : "-");
+                caller("h747","cover",gd);
+            }
+            if (copened && cw3 < 8) {
+                cw3++;
+                unsigned vis=0, nwc=0;
+                if (layer) dump_layer_tree(layer, 0, &vis, &nwc);
+                char wd[110];
+                snprintf(wd, sizeof wd,
+                    "walk3#%u ctx=0x%x visited=%u contents=%u",
+                    cw3, contextId, vis, nwc);
+                caller("h747","walk",wd);
+            }
+        }
+    }
 }
 
 static void trace_server_context_slot(id self, SEL selector, id object, NSUInteger slot)

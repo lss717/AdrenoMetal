@@ -392,6 +392,7 @@ static void *h747_iosurface_base_of(id ob)
 static unsigned gH747SurfSeen;
 static unsigned gH747ClsSeen;
 static unsigned gH747WalkRows;
+static unsigned gH747Walk2;
 static void dump_layer_tree(id layer, unsigned depth, unsigned *visited,
                             unsigned *nodes_with_contents)
 {
@@ -660,6 +661,37 @@ static void trace_server_layer_commit(id self, SEL selector, id layer)
              rootContents ? object_getClassName(rootContents) : "-",
              getpid(), getprogname() ? getprogname() : "?");
     caller("srv", "event_layer_commit", detail);
+    /* H747G: cover-window gate. The first FOUR distinct committing contexts are
+     * the early/home set; the FIFTH distinct context is treated as the Cover /
+     * display-commit window (H747E/F showed the global walk quota burning out on
+     * the early two contexts ~30min before cover commits). On first sight of a
+     * NEW context we re-arm the coverage anchors and walk THIS commit's root
+     * layer tree in place (no dependence on later census dumps). Bounded. */
+    {
+        static uint32_t early[4];
+        static unsigned early_n;
+        static bool cover_opened;
+        static unsigned cover_walks;
+        bool seen=false;
+        for (unsigned q=0;q<early_n;++q) if (early[q]==contextId) {seen=true;break;}
+        if (!seen) {
+            if (early_n<4) { early[early_n++]=contextId; }
+            else if (!cover_opened) { cover_opened=true; gH747ClsSeen=0; gH747SurfSeen=0; gH747Walk2=0;
+                char gd[96];
+                snprintf(gd,sizeof gd,"opened ctx=0x%x depth=%u layer_cls=%.20s",
+                    contextId, depth, object_getClassName(self));
+                caller("h747","cover",gd); }
+        }
+        if (cover_opened && !seen && cover_walks < 8) {
+            cover_walks++;
+            unsigned vis=0, nwc=0;
+            dump_layer_tree(root, 0, &vis, &nwc);
+            char wd[120];
+            snprintf(wd,sizeof wd,"walk2#%u ctx=0x%x visited=%u contents=%u",
+                cover_walks, contextId, vis, nwc);
+            caller("h747","walk",wd);
+        }
+    }
 }
 
 static void trace_server_display_surface(id self, SEL selector,
@@ -833,6 +865,32 @@ static uintptr_t h735j_decode(uintptr_t va, int *kind)
     }
     return 0;
 }
+static void (*gLayerSetContents)(id, SEL, id);
+static unsigned gSetContentsRows;
+/* H747G: the verified moment any layer GETS content. CALayer + setContents:
+ * are QuartzCore-verified (selector in __TEXT strings; class name printed by
+ * every commit row). Forward first (behavior preserved), then bounded
+ * observation: layer, value class, and when CF type is IOSurface the kernel
+ * assigned ID + userland base for the dims/accept join. */
+static void trace_layer_set_contents(id self, SEL selector, id contents)
+{
+    if (gLayerSetContents) gLayerSetContents(self, selector, contents);
+    if (gSetContentsRows >= 24) return;
+    ++gSetContentsRows;
+    char cd[150];
+    const CFTypeID tid = contents ? CFGetTypeID((CFTypeRef)contents) : 0;
+    const CFTypeID sit = h747_iosurface_type_id();
+    const bool is_surf = contents && sit && tid==sit;
+    snprintf(cd, sizeof cd,
+        "setc#%u layer=%p lcls=%.20s vcls=%.20s cfid=%lu id=%u base=%p",
+        gSetContentsRows, (void *)self, object_getClassName(self),
+        contents ? object_getClassName(contents) : "-",
+        (unsigned long)tid,
+        is_surf ? h747_iosurface_id_of(contents) : 0u,
+        is_surf ? h747_iosurface_base_of(contents) : NULL);
+    caller("h747","setc",cd);
+}
+
 static void install_server_ca_event_hooks(void)
 {
     Class context = NSClassFromString(@"CAContext");
@@ -853,6 +911,10 @@ static void install_server_ca_event_hooks(void)
     const bool displaySurface = install_trace_instance_hook(
         display, "presentSurface:withOptions:",
         (IMP) trace_server_display_surface, &gServerDisplayPresentSurface);
+    const bool setContents = install_trace_instance_hook(
+        objc_getClass("CALayer"), "setContents:",
+        (IMP) trace_layer_set_contents, (IMP *)&gLayerSetContents);
+    caller("srv", "event_h747g_hooks", setContents ? "setc=1" : "setc=0");
     /* H733: encoding-gated frame-marker hooks; an absent or non-double
      * signature is reported and left unhooked - the log line is the
      * coverage statement, not silence. */

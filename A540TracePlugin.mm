@@ -3701,7 +3701,7 @@ static void h753_enter(int slot, id self)
         gH753[slot].hits++;
         char b[150];
         snprintf(b, sizeof b, "enter n=%u self=%p cls=%.40s",
-                 (unsigned)gH753[slot].hits, (void *)__bridge void *self,
+                 (unsigned)gH753[slot].hits, (__bridge void *)self,
                  object_getClassName(self));
         caller("h753", gH753[slot].cls, b);
     }
@@ -3778,7 +3778,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
             if (!m) { snprintf(ab, sizeof ab, "install method-missing t_ms=%lld",
                         (long long)((h753ts.tv_sec * 1000LL) + h753ts.tv_nsec / 1000000LL));
                 caller("h753", gH753[si].cls, ab); continue; }
-            IMP tramp = (si == 0) ? h753_start0 : h753_start1;
+            IMP tramp = (si == 0) ? (IMP)h753_start0 : (IMP)h753_start1;
             IMP old = method_setImplementation(m, tramp);
             gH753[si].orig = old; gH753[si].hits = 0;
             snprintf(ab, sizeof ab, "install old=%p verify=%d t_ms=%lld",

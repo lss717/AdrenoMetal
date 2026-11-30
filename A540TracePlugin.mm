@@ -3725,6 +3725,33 @@ static bool h754_wanted(SEL s)
     for (unsigned k = 0; k < 8; ++k) if (!strcmp(n, exact[k])) return true;
     return !strncmp(n, "start", 5) && (n[5] == 0 || n[5] == ':' || (unsigned)(n[5] - 'a') < 26u);
 }
+/* H756: CAWindowServer update-request callback census + hook.
+ * Static selector refs are unresolvable in this DSC extraction (chained fixups), so
+ * discovery is RUNTIME: method presence + type encoding (return v/id and third-element
+ * @ vs raw pointer decide the safe forwarder), then log-then-forward. A getter read at
+ * install records the CURRENT callback value. */
+struct H756Slot { SEL sel; IMP orig; volatile unsigned hits; bool argIsObject; } gH756[4];
+static unsigned gH756Count;
+static void h756_void1(id self, SEL _cmd, void *a1)
+{
+    for (unsigned i = 0; i < gH756Count; ++i) {
+        if (gH756[i].sel != _cmd || !gH756[i].orig) continue;
+        if (gH756[i].hits < 6u) {
+            gH756[i].hits++;
+            char b[200];
+            int u = snprintf(b, sizeof b, "set n=%u self=%p arg=%p",
+                             (unsigned)gH756[i].hits, (__bridge void *)self, a1);
+            if (gH756[i].argIsObject && a1 && (uintptr_t)a1 >= 0x100000000ULL
+                && (uintptr_t)a1 <= 0x8000000000ULL)
+                snprintf(b + u, sizeof b - u, " argcls=%.40s",
+                         object_getClassName((__bridge id)a1));
+            caller("h756", sel_getName(_cmd), b);
+        }
+        ((void (*)(id, SEL, void *))gH756[i].orig)(self, _cmd, a1);
+        return;
+    }
+}
+
 /* H755: creation census. Two generic forwarders chosen by method arity (verified via
  * method_getNumberOfArguments before replacing, so forwarding never mis-counts):
  * h755_ret1 = (self,_cmd,arg) -> id; h755_ret2 = (self,_cmd,arg1,arg2) -> id.
@@ -3830,7 +3857,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H755");
+    caller("builder", "build", "H756");
     /* H752 OBSERVATION ONLY: runtime ABI audit of the display-link classes.
      * Static QC metadata was unreadable through chained fixups and the two
      * frame-time selector strings behaved dead (responds=0/0 on d0, §579), so
@@ -3916,6 +3943,61 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
         if (h755mdl) {
             h755_dump_list("CAMetalDisplayLink", h755mdl, false);
             h755_dump_list("CAMetalDisplayLink", h755mdl, true);
+            h755_hook(h755mdl, "_initWithMetalLinkItem:", 3);
+            h755_hook(h755mdl, "initWithMetalLayer:", 3);
+        }
+        /* H756: CAWindowServer update-request callback. */
+        Class cws = objc_getClass("CAWindowServer");
+        if (!cws) { caller("h756", "CAWindowServer", "cls-missing"); }
+        else {
+            unsigned cn = 0;
+            Method *cms = class_copyMethodList(cws, &cn);
+            Method setter = NULL; Method getter = NULL;
+            for (unsigned i = 0; cms && i < cn; ++i) {
+                const char *sn = sel_getName(method_getName(cms[i]));
+                if (sn && !strcmp(sn, "setUpdateRequestCallback:")) setter = cms[i];
+                if (sn && !strcmp(sn, "updateRequestCallback")) getter = cms[i];
+            }
+            char cb[220];
+            snprintf(cb, sizeof cb, "probe methods=%u setter=%d getter=%d", cn,
+                     setter ? 1 : 0, getter ? 1 : 0);
+            if (setter) {
+                const char *enc = method_getTypeEncoding(setter);
+                snprintf(cb + strlen(cb), sizeof(cb) - strlen(cb), " enc=%.40s", enc ? enc : "?");
+                bool argObj = enc && enc[0] == 'v' && strchr(enc + 1, '@') != NULL;
+                unsigned nargs = (unsigned)method_getNumberOfArguments(setter);
+                if (enc && enc[0] == 'v' && nargs == 3 && gH756Count < 4) {
+                    IMP old = method_setImplementation(setter, (IMP)h756_void1);
+                    gH756[gH756Count].sel = method_getName(setter);
+                    gH756[gH756Count].orig = old;
+                    gH756[gH756Count].hits = 0;
+                    gH756[gH756Count].argIsObject = argObj;
+                    ++gH756Count;
+                    snprintf(cb + strlen(cb), sizeof(cb) - strlen(cb),
+                             " install old=%p verify=%d argobj=%d", (void *)old,
+                             (int)(method_getImplementation(setter) == (IMP)h756_void1),
+                             argObj ? 1 : 0);
+                } else {
+                    snprintf(cb + strlen(cb), sizeof(cb) - strlen(cb),
+                             " install skipped arity=%u ret=%.1s", nargs, enc ? enc : "?");
+                }
+            }
+            caller("h756", "CAWindowServer", cb);
+            if (getter) {
+                id srv = nil;
+                @try { srv = ((id (*)(id, SEL))objc_msgSend)(
+                            object_getClass(cws), sel_registerName("serverIfRunning")); }
+                @catch (id e) { srv = nil; }
+                char gb[160];
+                if (srv) {
+                    void *cv = nil;
+                    @try { cv = ((void *(*)(id, SEL))objc_msgSend)(srv, method_getName(getter)); }
+                    @catch (id e) { cv = (void *)0xdead; }
+                    snprintf(gb, sizeof gb, "getvalue srv=%p cb=%p", (__bridge void *)srv, cv);
+                } else snprintf(gb, sizeof gb, "getvalue srv=nil");
+                caller("h756", "serverIfRunning", gb);
+            }
+            if (cms) free(cms);
         }
     }
     /* H272j: dump the menus synchronously here.  The queues flush once the

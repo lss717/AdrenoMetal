@@ -605,25 +605,32 @@ static void trace_server_context_layer(id self, SEL selector, id layer)
      * (re-arms cls/surf), and each NEW-id attach walks the just-attached root
      * layer IN PLACE (walk3#1-8). Same-forwarded state, bounded, read-only. */
     {
-        static uint32_t ectx[4];
-        static unsigned ectxn;
+        /* H747I CALIBRATION (H747G boot rows): cover does NOT arrive as a new
+         * context id - it RE-ATTACHES an EARLY ctx with displayId 0x0 -> 0x1
+         * (srv#1714 ctx=0x49340ed5 display=0x1 @2721.4s exactly at the swap
+         * wave). The distinct-id gate therefore misses cover EVERY boot.
+         * Corrected gate: any context-layer event with displayId==0x1 opens the
+         * cover window once (re-arms cls/surf) and walks the attached root in
+         * place (walk3 rows, per distinct (ctx,display) attach, cap 8). */
         static bool copened;
         static unsigned cw3;
-        bool seen=false;
-        for (unsigned q=0;q<ectxn;++q) if (ectx[q]==contextId) {seen=true;break;}
-        if (!seen && ectxn<4) { ectx[ectxn++]=contextId; }
-        else if (!seen) {
+        static uint32_t walked_ctx[8];
+        static bool walked[8];
+        unsigned slot=8;
+        for (unsigned q=0;q<8;++q) if (walked_ctx[q]==contextId) {slot=q;break;}
+        if (displayId==1u) {
             if (!copened) {
                 copened=true; gH747ClsSeen=0; gH747SurfSeen=0; cw3=0;
                 char gd[120];
                 snprintf(gd, sizeof gd,
-                    "opened2 ctx=0x%x display=0x%x lcls=%.20s",
+                    "opened ctx=0x%x display=0x%x lcls=%.20s",
                     contextId, displayId,
                     layer ? object_getClassName(layer) : "-");
                 caller("h747","cover",gd);
             }
-            if (copened && cw3 < 8) {
-                cw3++;
+            if (slot==8 && cw3<8) { unsigned q=cw3; if(q<8){walked_ctx[q]=contextId; walked[q]=false;} slot=q; }
+            if (slot<8 && !walked[slot] && copened && cw3<8) {
+                walked[slot]=true; cw3++;
                 unsigned vis=0, nwc=0;
                 if (layer) dump_layer_tree(layer, 0, &vis, &nwc);
                 char wd[110];

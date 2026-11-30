@@ -375,7 +375,23 @@ static uint32_t h747_iosurface_id_of(id ob)
     }
     return (gi && ob) ? (uint32_t)gi((__bridge const void *)ob) : 0u;
 }
+static void *h747_iosurface_base_of(id ob)
+{
+    static void *(*ga)(const void *) = NULL;
+    static int done = 0;
+    if (!done) {
+        done = 1;
+        void *h = dlopen(
+            "/System/Library/Frameworks/IOSurface.framework/IOSurface",
+            1);
+        if (h) ga = (void *(*)(const void *))dlsym(h,
+            "IOSurfaceGetAddress");
+    }
+    return (ga && ob) ? ga((__bridge const void *)ob) : NULL;
+}
 static unsigned gH747SurfSeen;
+static unsigned gH747ClsSeen;
+static unsigned gH747WalkRows;
 static void dump_layer_tree(id layer, unsigned depth, unsigned *visited,
                             unsigned *nodes_with_contents)
 {
@@ -396,16 +412,31 @@ static void dump_layer_tree(id layer, unsigned depth, unsigned *visited,
      * IOMobileFramebufferRef handle, NOT an IOSurface - that
      * probe stays for the record but match=0 there is EXPECTED
      * (wrong-object note, per gate). */
+    /* H747F: cls row for the FIRST FOUR non-nil contents nodes of ANY
+     * CF type (closes the H747E blind spot: a type mismatch printed
+     * nothing at all, so 'no rows' could not separate an empty tree from
+     * a non-IOSurface backing). Bounded; read-only. */
+    if (contents && gH747ClsSeen < 4) {
+        gH747ClsSeen++;
+        char cd[96];
+        snprintf(cd, sizeof cd,
+            "cls#%u node=%u cfid=%lu cls=%.24s",
+            gH747ClsSeen, index,
+            (unsigned long)CFGetTypeID((CFTypeRef)contents),
+            object_getClassName(contents));
+        caller("h747", "cls", cd);
+    }
     if (contents && gH747SurfSeen < 2) {
         CFTypeID st = h747_iosurface_type_id();
         if (st && CFGetTypeID((CFTypeRef)contents) == st) {
             gH747SurfSeen++;
             char sd[140];
             snprintf(sd, sizeof sd,
-                "surf#%u node=%u cls=%.24s id=%u",
+                "surf#%u node=%u cls=%.24s id=%u base=%p",
                 gH747SurfSeen, index,
                 object_getClassName(contents),
-                h747_iosurface_id_of(contents));
+                h747_iosurface_id_of(contents),
+                h747_iosurface_base_of(contents));
             caller("h747", "surf", sd);
         }
     }
@@ -3217,6 +3248,18 @@ static void probe_display_frame(const char *why)
                 unsigned visited = 0;
                 if (clay) {
                     dump_layer_tree(clay, 0, &visited, &nodes_with_contents);
+                    /* H747F: per-dump walk coverage row (first 8 dumps):
+                     * distinguishes 'tree walked, zero content nodes' from
+                     * 'walk never reached content'. */
+                    if (gH747WalkRows < 8) {
+                        gH747WalkRows++;
+                        char wd[96];
+                        snprintf(wd, sizeof wd,
+                            "walk#%u ctx=0x%x visited=%u contents=%u",
+                            gH747WalkRows, cid, visited,
+                            nodes_with_contents);
+                        caller("h747", "walk", wd);
+                    }
                 }
                 observe_context_state(why, srv, cid, ctxDisplayId, displayMask,
                                       (uintptr_t) clay, (unsigned) subs,

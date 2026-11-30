@@ -3691,6 +3691,26 @@ static void probe_display_frame(const char *why)
  * three runs died at ~157-209 s while the Metal device was only built at 213-289 s,
  * so a device-init-scheduled probe can never be reached.  Five attempts, 30 s apart,
  * all before the death window. */
+/* H753 file-scope state: two own-method START hooks (CADisplayLink, CAMetalDisplayLink)
+ * installed on backboardd only. Trampolines log then forward to the captured original IMP. */
+struct H753Slot { const char *cls; IMP orig; volatile unsigned hits; }
+    gH753[2] = { {"CADisplayLink", NULL, 0}, {"CAMetalDisplayLink", NULL, 0} };
+static void h753_enter(int slot, id self)
+{
+    if (gH753[slot].hits < 8u) {
+        gH753[slot].hits++;
+        char b[150];
+        snprintf(b, sizeof b, "enter n=%u self=%p cls=%.40s",
+                 (unsigned)gH753[slot].hits, (void *)__bridge void *self,
+                 object_getClassName(self));
+        caller("h753", gH753[slot].cls, b);
+    }
+    if (gH753[slot].orig)
+        ((void (*)(id, SEL))gH753[slot].orig)(self, @selector(start));
+}
+static void h753_start0(id self, SEL _cmd) { (void)_cmd; h753_enter(0, self); }
+static void h753_start1(id self, SEL _cmd) { (void)_cmd; h753_enter(1, self); }
+
 __attribute__((constructor)) static void a540_early_display_probe(void)
 {
     /* H272g: no process gate.  +[CAWindowServer serverIfRunning] already returns nil
@@ -3705,7 +3725,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H752");
+    caller("builder", "build", "H753");
     /* H752 OBSERVATION ONLY: runtime ABI audit of the display-link classes.
      * Static QC metadata was unreadable through chained fixups and the two
      * frame-time selector strings behaved dead (responds=0/0 on d0, §579), so
@@ -3740,6 +3760,31 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
                 if (ms) free(ms);
             }
             caller("abi", h752Classes[ci], ab);
+        }
+    }
+    /* H753: install the two call-through START hooks (own-methods proven by the
+     * H752 audit). Install row carries the captured original IMP and a live-verify
+     * bit (row self=1 means the class now dispatches start: through us). */
+    if (name && !strcmp(name, "backboardd")) {
+        struct timespec h753ts;
+        clock_gettime(CLOCK_MONOTONIC, &h753ts);
+        for (int si = 0; si < 2; ++si) {
+            Class k = objc_getClass(gH753[si].cls);
+            char ab[170];
+            if (!k) { snprintf(ab, sizeof ab, "install cls-missing t_ms=%lld",
+                        (long long)((h753ts.tv_sec * 1000LL) + h753ts.tv_nsec / 1000000LL));
+                caller("h753", gH753[si].cls, ab); continue; }
+            Method m = class_getInstanceMethod(k, @selector(start));
+            if (!m) { snprintf(ab, sizeof ab, "install method-missing t_ms=%lld",
+                        (long long)((h753ts.tv_sec * 1000LL) + h753ts.tv_nsec / 1000000LL));
+                caller("h753", gH753[si].cls, ab); continue; }
+            IMP tramp = (si == 0) ? h753_start0 : h753_start1;
+            IMP old = method_setImplementation(m, tramp);
+            gH753[si].orig = old; gH753[si].hits = 0;
+            snprintf(ab, sizeof ab, "install old=%p verify=%d t_ms=%lld",
+                     (void *)old, (int)(method_getImplementation(m) == tramp),
+                     (long long)((h753ts.tv_sec * 1000LL) + h753ts.tv_nsec / 1000000LL));
+            caller("h753", gH753[si].cls, ab);
         }
     }
     /* H272j: dump the menus synchronously here.  The queues flush once the

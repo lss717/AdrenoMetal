@@ -3752,6 +3752,94 @@ static void h756_void1(id self, SEL _cmd, void *a1)
     }
 }
 
+/* H758: the modern sync-wiring surface on CAWindowServerDisplay, discovered live in H757
+ * (own=243, registerForSyncNotifications:withBlock: in the head rows). Hooks are installed
+ * ONLY after the runtime type encoding matches the expected shape, so forwarding signatures
+ * are never guessed: v16@0:8 -> void0; v24@0:8d16 -> double; v24@0:8@16 -> object1;
+ * v32@0:8@16@?24 -> object1+block. Log-then-forward, cap 6/entry. _impl ivar scan at install
+ * times the CURRENT sync state to bound the pre-load blind window (d0 exists by 358s, load ~365s). */
+struct H758Slot { SEL sel; int kind; IMP orig; volatile unsigned hits; } gH758[6];
+static unsigned gH758Count;
+static void h758_fire(int slot, id self, void *a1, void *a2)
+{
+    if (gH758[slot].hits < 6u) {
+        gH758[slot].hits++;
+        char b[200];
+        int u = snprintf(b, sizeof b, "fire n=%u self=%p", (unsigned)gH758[slot].hits,
+                         (__bridge void *)self);
+        if (gH758[slot].kind >= 2 && a1 && (uintptr_t)a1 >= 0x100000000ULL
+            && (uintptr_t)a1 <= 0x8000000000ULL)
+            u += snprintf(b + u, sizeof b - u, " a1=%.30s", object_getClassName((__bridge id)a1));
+        if (gH758[slot].kind == 4 && a2 && (uintptr_t)a2 >= 0x100000000ULL
+            && (uintptr_t)a2 <= 0x8000000000ULL)
+            snprintf(b + u, sizeof b - u, " blk=%.30s", object_getClassName((__bridge id)a2));
+        caller("h758", sel_getName(gH758[slot].sel), b);
+    }
+}
+static void h758_t0(id self, SEL _cmd)
+{
+    for (unsigned i = 0; i < gH758Count; ++i) if (gH758[i].sel == _cmd) {
+        h758_fire((int)i, self, NULL, NULL);
+        if (gH758[i].orig) ((void (*)(id, SEL))gH758[i].orig)(self, _cmd);
+        return;
+    }
+}
+static void h758_td(id self, SEL _cmd, double d)
+{
+    for (unsigned i = 0; i < gH758Count; ++i) if (gH758[i].sel == _cmd) {
+        if (gH758[i].hits < 6u) { gH758[i].hits++;
+            char b[160]; snprintf(b, sizeof b, "fire n=%u self=%p d=%.6f",
+                (unsigned)gH758[i].hits, (__bridge void *)self, d);
+            caller("h758", sel_getName(gH758[i].sel), b); }
+        if (gH758[i].orig) ((void (*)(id, SEL, double))gH758[i].orig)(self, _cmd, d);
+        return;
+    }
+}
+static void h758_t1(id self, SEL _cmd, void *a1)
+{
+    for (unsigned i = 0; i < gH758Count; ++i) if (gH758[i].sel == _cmd) {
+        h758_fire((int)i, self, a1, NULL);
+        if (gH758[i].orig) ((void (*)(id, SEL, void *))gH758[i].orig)(self, _cmd, a1);
+        return;
+    }
+}
+static void h758_t2(id self, SEL _cmd, void *a1, void *a2)
+{
+    for (unsigned i = 0; i < gH758Count; ++i) if (gH758[i].sel == _cmd) {
+        h758_fire((int)i, self, a1, a2);
+        if (gH758[i].orig) ((void (*)(id, SEL, void *, void *))gH758[i].orig)(self, _cmd, a1, a2);
+        return;
+    }
+}
+static void h758_hook(Class cls, const char *name)
+{
+    unsigned n = 0;
+    Method *ms = class_copyMethodList(cls, &n);
+    for (unsigned i = 0; ms && i < n && gH758Count < 6; ++i) {
+        const char *sn = sel_getName(method_getName(ms[i]));
+        if (!sn || strcmp(sn, name)) continue;
+        const char *enc = method_getTypeEncoding(ms[i]);
+        unsigned nargs = (unsigned)method_getNumberOfArguments(ms[i]);
+        int kind = -1; IMP tramp = NULL;
+        if (enc && nargs == 2 && !strncmp(enc, "v16@0:8", 7)) { kind = 0; tramp = (IMP)h758_t0; }
+        else if (enc && nargs == 3 && !strncmp(enc, "v24@0:8d", 8)) { kind = 1; tramp = (IMP)h758_td; }
+        else if (enc && nargs == 3 && !strncmp(enc, "v24@0:8@", 8)) { kind = 2; tramp = (IMP)h758_t1; }
+        else if (enc && nargs == 4 && !strncmp(enc, "v32@0:8@", 8)) { kind = 4; tramp = (IMP)h758_t2; }
+        char rb[200];
+        if (kind < 0) { snprintf(rb, sizeof rb, "skip enc=%.24s nargs=%u", enc ? enc : "?", nargs);
+            caller("h758", name, rb); break; }
+        IMP old = method_setImplementation(ms[i], tramp);
+        gH758[gH758Count].sel = method_getName(ms[i]);
+        gH758[gH758Count].kind = kind; gH758[gH758Count].orig = old; gH758[gH758Count].hits = 0;
+        ++gH758Count;
+        snprintf(rb, sizeof rb, "install kind=%d old=%p verify=%d enc=%.24s",
+                 kind, (void *)old, (int)(method_getImplementation(ms[i]) == tramp), enc ? enc : "?");
+        caller("h758", name, rb);
+        break;
+    }
+    if (ms) free(ms);
+}
+
 /* H755: creation census. Two generic forwarders chosen by method arity (verified via
  * method_getNumberOfArguments before replacing, so forwarding never mis-counts):
  * h755_ret1 = (self,_cmd,arg) -> id; h755_ret2 = (self,_cmd,arg1,arg2) -> id.
@@ -3857,7 +3945,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H757");
+    caller("builder", "build", "H758");
     /* H752 OBSERVATION ONLY: runtime ABI audit of the display-link classes.
      * Static QC metadata was unreadable through chained fixups and the two
      * frame-time selector strings behaved dead (responds=0/0 on d0, §579), so
@@ -4026,6 +4114,57 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
                      kn, hasSet, hasGet, hasCad);
             caller("h757", h757Classes[ki], fb);
             h755_dump_list(h757Classes[ki], kc, false);
+        }
+        /* H758 install + pre-load state bound. d0 is fetched the same way the H291 census
+         * does (serverIfRunning -> displays[0]); its _impl ivars are scanned ONCE for
+         * names containing sync/notif/callback/update to state whether a sync registration
+         * ALREADY existed at plugin load (bounds the 164-365 s blind window). */
+        Class dispCls = objc_getClass("CAWindowServerDisplay");
+        id srv8 = nil;
+        @try { srv8 = ((id (*)(id, SEL))objc_msgSend)(
+                    objc_getClass("CAWindowServer"), sel_registerName("serverIfRunning")); }
+        @catch (id e) { srv8 = nil; }
+        id d08 = nil;
+        if (srv8) {
+            id disp8 = nil;
+            @try { disp8 = ((id (*)(id, SEL))objc_msgSend)(srv8, sel_registerName("displays")); }
+            @catch (id e) { disp8 = nil; }
+            unsigned long long cnt8 = disp8 ? ((unsigned long long (*)(id, SEL))objc_msgSend)(
+                disp8, sel_registerName("count")) : 0;
+            if (disp8 && cnt8 > 0)
+                d08 = ((id (*)(id, SEL, unsigned long long))objc_msgSend)(
+                    disp8, sel_registerName("objectAtIndex:"), 0);
+        }
+        char sb[200];
+        int us = snprintf(sb, sizeof sb, "state d0=%p", d08 ? (__bridge void *)d08 : NULL);
+        if (d08) {
+            void *implp = NULL;
+            memcpy(&implp, (const char *)(__bridge void *)d08 + 0x8, sizeof implp);
+            if (implp && (uintptr_t)implp >= 0x100000000ULL && (uintptr_t)implp <= 0x8000000000ULL) {
+                Class ic = object_getClass((__bridge id)implp);
+                unsigned in = 0;
+                Ivar *ivs = class_copyIvarList(ic, &in);
+                us += snprintf(sb + us, sizeof sb - us, " impl=%.30s iv=%u",
+                               ic ? object_getClassName(ic) : "-", in);
+                for (unsigned i = 0; ivs && i < in && us < (int)sizeof(sb) - 40; ++i) {
+                    const char *nm = ivar_getName(ivs[i]);
+                    if (!nm) continue;
+                    if (strstr(nm, "sync") || strstr(nm, "Sync") || strstr(nm, "notif")
+                        || strstr(nm, "callback") || strstr(nm, "update")) {
+                        ptrdiff_t of = ivar_getOffset(ivs[i]);
+                        uintptr_t v = 0;
+                        memcpy(&v, (const char *)implp + of, sizeof v);
+                        us += snprintf(sb + us, sizeof sb - us, " %.14s=0x%llx", nm, (unsigned long long)v);
+                    }
+                }
+                if (ivs) free(ivs);
+            } else us += snprintf(sb + us, sizeof sb - us, " impl-bad");
+        }
+        caller("h758", "preload-state", sb);
+        if (dispCls) {
+            h758_hook(dispCls, "registerForSyncNotifications:withBlock:");
+            h758_hook(dispCls, "setMaximumRefreshRate:");
+            h758_hook(dispCls, "willUnblank");
         }
     }
     /* H272j: dump the menus synchronously here.  The queues flush once the

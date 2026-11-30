@@ -883,7 +883,7 @@ static void trace_layer_set_contents(id self, SEL selector, id contents)
     const bool is_surf = contents && sit && tid==sit;
     snprintf(cd, sizeof cd,
         "setc#%u layer=%p lcls=%.20s vcls=%.20s cfid=%lu id=%u base=%p",
-        gSetContentsRows, (void *)self, object_getClassName(self),
+        gSetContentsRows, (__bridge void *)self, object_getClassName(self),
         contents ? object_getClassName(contents) : "-",
         (unsigned long)tid,
         is_surf ? h747_iosurface_id_of(contents) : 0u,

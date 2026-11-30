@@ -2584,6 +2584,35 @@ static void probe_display_frame(const char *why)
                     caller("d0", "h684", ib);
                 }
             }
+            /* H751 MECHANISM PROBE (not the final fix): H750 published
+             * IOMFBDisplayRefresh at ~329 s yet the timing ivars were still
+             * 0x0 when d0 was dumped at ~471 s, so the property alone does not
+             * reach CAWindowServerDisplay.  Give d0 its declared 60 Hz contract
+             * through the real setters once, then re-read the offsets the H684b
+             * dump showed (0x20/0x28) so the row proves both the call and the
+             * stored effect.  Runs only where d0 exists (render server). */
+            if (d0) {
+                static bool h751Done;
+                if (!h751Done) {
+                    h751Done = true;
+                    Class hc = object_getClass(d0);
+                    SEL smin = sel_registerName("setMinimumFrameTime:");
+                    SEL smax = sel_registerName("setMaximumFrameTime:");
+                    bool rmin = class_respondsToSelector(hc, smin);
+                    bool rmax = class_respondsToSelector(hc, smax);
+                    if (rmin)
+                        ((void (*)(id, SEL, unsigned long long))objc_msgSend)(d0, smin, 16666666ULL);
+                    if (rmax)
+                        ((void (*)(id, SEL, unsigned long long))objc_msgSend)(d0, smax, 66666666ULL);
+                    unsigned long long mn = 0, mx = 0;
+                    memcpy(&mn, (const char *)(__bridge void *)d0 + 0x20, sizeof mn);
+                    memcpy(&mx, (const char *)(__bridge void *)d0 + 0x28, sizeof mx);
+                    char i7[160];
+                    snprintf(i7, sizeof i7, "inject responds=%d/%d min=0x%llx max=0x%llx",
+                             rmin ? 1 : 0, rmax ? 1 : 0, mn, mx);
+                    caller("d0", "h751", i7);
+                }
+            }
             id dctx = observer_object(d0, "context");
             id dlayer = observer_object(d0, "layer");
             const unsigned long long flags = observer_u64(srv, "rendererFlags", UINT64_MAX);

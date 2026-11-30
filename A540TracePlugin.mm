@@ -3691,25 +3691,40 @@ static void probe_display_frame(const char *why)
  * three runs died at ~157-209 s while the Metal device was only built at 213-289 s,
  * so a device-init-scheduled probe can never be reached.  Five attempts, 30 s apart,
  * all before the death window. */
-/* H753 file-scope state: two own-method START hooks (CADisplayLink, CAMetalDisplayLink)
- * installed on backboardd only. Trampolines log then forward to the captured original IMP. */
-struct H753Slot { const char *cls; IMP orig; volatile unsigned hits; }
-    gH753[2] = { {"CADisplayLink", NULL, 0}, {"CAMetalDisplayLink", NULL, 0} };
-static void h753_enter(int slot, id self)
+/* H754 file-scope state. H753 lesson: the want-index print hid which names ACTUALLY
+ * matched - class_getInstanceMethod(start) then proved start absent on both classes, so the
+ * H752 reading was wrong. H754 (a) dumps the COMPLETE own-selector lists and (b) hooks every
+ * own method whose selector is in the entry-point set through one generic trampoline that
+ * dispatches by _cmd against a captured table; log-then-forward, per-entry cap 8, max 8 entries. */
+struct H754Entry { Class cls; SEL sel; IMP orig; volatile unsigned hits; } gH754[8];
+static unsigned gH754Count;
+static void h754_tramp(id self, SEL _cmd)
 {
-    if (gH753[slot].hits < 8u) {
-        gH753[slot].hits++;
-        char b[150];
-        snprintf(b, sizeof b, "enter n=%u self=%p cls=%.40s",
-                 (unsigned)gH753[slot].hits, (__bridge void *)self,
-                 object_getClassName(self));
-        caller("h753", gH753[slot].cls, b);
+    for (unsigned i = 0; i < gH754Count; ++i) {
+        if (gH754[i].sel != _cmd) continue;
+        if (gH754[i].hits < 8u) {
+            gH754[i].hits++;
+            char b[160];
+            snprintf(b, sizeof b, "enter n=%u self=%p cls=%.40s",
+                     (unsigned)gH754[i].hits, (__bridge void *)self,
+                     object_getClassName(self));
+            caller("h754", sel_getName(_cmd), b);
+        }
+        if (gH754[i].orig)
+            ((void (*)(id, SEL))gH754[i].orig)(self, _cmd);
+        return;
     }
-    if (gH753[slot].orig)
-        ((void (*)(id, SEL))gH753[slot].orig)(self, @selector(start));
 }
-static void h753_start0(id self, SEL _cmd) { (void)_cmd; h753_enter(0, self); }
-static void h753_start1(id self, SEL _cmd) { (void)_cmd; h753_enter(1, self); }
+static bool h754_wanted(SEL s)
+{
+    const char *n = sel_getName(s);
+    if (!n) return false;
+    static const char *exact[] = {"start", "setPaused:", "setEnabled:",
+                                  "addToRunLoop:forMode:", "setFrameInterval:",
+                                  "setPreferredFramesPerSecond:", "_start", "startAnimation"};
+    for (unsigned k = 0; k < 8; ++k) if (!strcmp(n, exact[k])) return true;
+    return !strncmp(n, "start", 5) && (n[5] == 0 || n[5] == ':' || (unsigned)(n[5] - 'a') < 26u);
+}
 
 __attribute__((constructor)) static void a540_early_display_probe(void)
 {
@@ -3725,7 +3740,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H753");
+    caller("builder", "build", "H754");
     /* H752 OBSERVATION ONLY: runtime ABI audit of the display-link classes.
      * Static QC metadata was unreadable through chained fixups and the two
      * frame-time selector strings behaved dead (responds=0/0 on d0, §579), so
@@ -3766,25 +3781,34 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
      * H752 audit). Install row carries the captured original IMP and a live-verify
      * bit (row self=1 means the class now dispatches start: through us). */
     if (name && !strcmp(name, "backboardd")) {
-        struct timespec h753ts;
-        clock_gettime(CLOCK_MONOTONIC, &h753ts);
-        for (int si = 0; si < 2; ++si) {
-            Class k = objc_getClass(gH753[si].cls);
-            char ab[170];
-            if (!k) { snprintf(ab, sizeof ab, "install cls-missing t_ms=%lld",
-                        (long long)((h753ts.tv_sec * 1000LL) + h753ts.tv_nsec / 1000000LL));
-                caller("h753", gH753[si].cls, ab); continue; }
-            Method m = class_getInstanceMethod(k, @selector(start));
-            if (!m) { snprintf(ab, sizeof ab, "install method-missing t_ms=%lld",
-                        (long long)((h753ts.tv_sec * 1000LL) + h753ts.tv_nsec / 1000000LL));
-                caller("h753", gH753[si].cls, ab); continue; }
-            IMP tramp = (si == 0) ? (IMP)h753_start0 : (IMP)h753_start1;
-            IMP old = method_setImplementation(m, tramp);
-            gH753[si].orig = old; gH753[si].hits = 0;
-            snprintf(ab, sizeof ab, "install old=%p verify=%d t_ms=%lld",
-                     (void *)old, (int)(method_getImplementation(m) == tramp),
-                     (long long)((h753ts.tv_sec * 1000LL) + h753ts.tv_nsec / 1000000LL));
-            caller("h753", gH753[si].cls, ab);
+        static const char *h754Classes[] = {"CADisplayLink", "CAMetalDisplayLink"};
+        for (int ci = 0; ci < 2; ++ci) {
+            Class k = objc_getClass(h754Classes[ci]);
+            if (!k) { caller("h754", h754Classes[ci], "cls-missing"); continue; }
+            unsigned mc = 0;
+            Method *ms = class_copyMethodList(k, &mc);
+            char ab[240];
+            int used = snprintf(ab, sizeof ab, "list n=%u:", mc);
+            for (unsigned mi = 0; ms && mi < mc; ++mi) {
+                const char *sn = sel_getName(method_getName(ms[mi]));
+                if (!sn) continue;
+                if (used + (int)strlen(sn) + 2 < (int)sizeof(ab) - 1)
+                    used += snprintf(ab + used, sizeof(ab) - used, " %s", sn);
+            }
+            caller("h754", h754Classes[ci], ab);
+            for (unsigned mi = 0; ms && mi < mc && gH754Count < 8; ++mi) {
+                SEL s = method_getName(ms[mi]);
+                if (!h754_wanted(s)) continue;
+                IMP old = method_setImplementation(ms[mi], (IMP)h754_tramp);
+                gH754[gH754Count].cls = k; gH754[gH754Count].sel = s;
+                gH754[gH754Count].orig = old; gH754[gH754Count].hits = 0;
+                ++gH754Count;
+                char ib[200];
+                snprintf(ib, sizeof ib, "install old=%p verify=%d",
+                         (void *)old, (int)(method_getImplementation(ms[mi]) == (IMP)h754_tramp));
+                caller("h754", sel_getName(s), ib);
+            }
+            if (ms) free(ms);
         }
     }
     /* H272j: dump the menus synchronously here.  The queues flush once the

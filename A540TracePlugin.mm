@@ -389,6 +389,69 @@ static void *h747_iosurface_base_of(id ob)
     }
     return (ga && ob) ? ga((__bridge const void *)ob) : NULL;
 }
+/* H747J: one-shot seed semantic control. Runs entirely on PUBLIC IOSurface C API
+ * (symbols verified exported by IOSurface.framework 21H461: IOSurfaceCreate,
+ * IOSurfaceLock, IOSurfaceUnlock, IOSurfaceGetSeed, IOSurfaceGetID,
+ * IOSurfaceGetTypeID + kIOSurface* keys). Own throwaway 16x16 BGRA surface,
+ * zero display-path interaction. Purpose: measure THIS platform's seed
+ * INCREMENT semantics for a CPU lock->write->unlock cycle BEFORE seed earns
+ * any evidentiary column. Output is about the CONTROL OBJECT ONLY. */
+static void h747_seed_control(void)
+{
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    void *h = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", 1);
+    if (!h) { caller("h747","seedctl","no-framework"); return; }
+    typedef void* (*CreateFn)(void*); /* CFDictionaryRef -> IOSurfaceRef */
+    typedef uint32_t (*SeedFn)(const void*);
+    typedef int (*LockFn)(const void*, uint32_t, void*);
+    typedef int (*UnlockFn)(const void*, uint32_t, void*);
+    typedef unsigned (*IdFn)(const void*);
+    CreateFn create=(CreateFn)dlsym(h,"IOSurfaceCreate");
+    SeedFn gseed=(SeedFn)dlsym(h,"IOSurfaceGetSeed");
+    LockFn lck=(LockFn)dlsym(h,"IOSurfaceLock");
+    UnlockFn unl=(UnlockFn)dlsym(h,"IOSurfaceUnlock");
+    IdFn gid=(IdFn)dlsym(h,"IOSurfaceGetID");
+    void *kWidth=dlsym(h,"kIOSurfaceWidth"), *kHeight=dlsym(h,"kIOSurfaceHeight");
+    void *kBpr=dlsym(h,"kIOSurfaceBytesPerRow"), *kPix=dlsym(h,"kIOSurfacePixelFormat");
+    if (!create||!gseed||!lck||!unl||!gid||!kWidth||!kHeight||!kBpr||!kPix) {
+        caller("h747","seedctl","missing-syms"); return;
+    }
+    CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!props) { caller("h747","seedctl","no-dict"); return; }
+    SInt32 w=16, hh=16, bpr=64;
+    uint32_t pf=0x42475241u; /* 'BGRA' */
+    CFNumberRef nW=CFNumberCreate(NULL,kCFNumberSInt32Type,&w);
+    CFNumberRef nH=CFNumberCreate(NULL,kCFNumberSInt32Type,&hh);
+    CFNumberRef nB=CFNumberCreate(NULL,kCFNumberSInt32Type,&bpr);
+    CFNumberRef nP=CFNumberCreate(NULL,kCFNumberSInt32Type,&pf);
+    CFDictionarySetValue(props,(const void*)kWidth,nW);
+    CFDictionarySetValue(props,(const void*)kHeight,nH);
+    CFDictionarySetValue(props,(const void*)kBpr,nB);
+    CFDictionarySetValue(props,(const void*)kPix,nP);
+    CFRelease(nW);CFRelease(nH);CFRelease(nB);CFRelease(nP);
+    const void *sf = create((void*)props);
+    CFRelease(props);
+    if (!sf) { caller("h747","seedctl","alloc-fail"); return; }
+    uint32_t s0 = gseed(sf);
+    int lr = lck(sf, 0u, NULL);
+    void *base = NULL;
+    typedef void*(*AddrFn)(const void*);
+    AddrFn gaddr=(AddrFn)dlsym(h,"IOSurfaceGetAddress");
+    if (gaddr) base=gaddr(sf);
+    if (!lr && base) *(volatile uint32_t*)base = 0xDEADBEEFu;
+    int ur = unl(sf, 0u, NULL);
+    uint32_t s1 = gseed(sf);
+    char cd[160];
+    snprintf(cd,sizeof cd,
+        "seed0=%u seed1=%u lock=%d unlock=%d wrote=%u id=%u",
+        s0,s1,lr,ur, (lr||!base)?0u:1u, gid(sf));
+    caller("h747","seedctl",cd);
+    /* keep control surface alive; nothing in the display path references it */
+}
+
 static unsigned gH747SurfSeen;
 static unsigned gH747ClsSeen;
 static unsigned gH747WalkRows;
@@ -3325,6 +3388,11 @@ static void probe_display_frame(const char *why)
                                     caller("h747", "sid", sd);
                                 }
                                 caller("h747", "post", "done");
+                                /* H747J: seed semantic control (own object, one-shot,
+                                 * never touches display state; per parent it gates
+                                 * only its own column and answers nothing about the
+                                 * lockscreen by itself). */
+                                h747_seed_control();
                             }
                         }
                     }

@@ -1695,7 +1695,7 @@ static void read_springboard_log(void)
             if (!utf8) continue;
             snprintf(text, sizeof text, "%.150s", utf8);
             caller("sblog", "sb", text);
-            ++shown;
+
         }
         snprintf(text, sizeof text, "total=%llu shown=%llu", total, shown);
         caller("sblog", "oslog", text);
@@ -3778,7 +3778,7 @@ static void h755_dump_list(const char *tag, Class k, bool metaclass)
     char ab[240];
     for (unsigned part = 0; true; ++part) {
         int used = snprintf(ab, sizeof ab, "%s n=%u part%u:", metaclass ? "cls" : "inst", n, part);
-        unsigned shown = 0;
+
         for (unsigned i = 0; ms && i < n; ++i) {
             if (part > 0 && (int)i < ((int)n + 1) / 2) continue;
             if (part == 0 && (int)i >= ((int)n + 1) / 2) continue;
@@ -3786,7 +3786,7 @@ static void h755_dump_list(const char *tag, Class k, bool metaclass)
             if (!sn) continue;
             if (used + (int)strlen(sn) + 2 < (int)sizeof(ab) - 2)
                 used += snprintf(ab + used, sizeof(ab) - used, " %s", sn);
-            ++shown;
+
         }
         caller("h755", tag, ab);
         if (part > 0 || n <= 1) break;
@@ -3803,13 +3803,13 @@ static void h755_hook(Class mc, const char *name, unsigned wantArity)
         if (!sn || strcmp(sn, name)) continue;
         unsigned arity = (unsigned)method_getNumberOfArguments(ms[i]);
         if (arity != wantArity) { char b[120]; snprintf(b, sizeof b, "install arity-mismatch=%u", arity); caller("h755", sn, b); break; }
-        IMP old = method_setImplementation(ms[i], (IMP)(arity == 3 ? h755_ret1 : h755_ret2));
+        IMP old = method_setImplementation(ms[i], (IMP)(void *)(arity == 3 ? (void *)h755_ret1 : (void *)h755_ret2));
         gH755[gH755Count].sel = s; gH755[gH755Count].arity = arity;
         gH755[gH755Count].orig = old; gH755[gH755Count].hits = 0;
         ++gH755Count;
         char b[140];
         snprintf(b, sizeof b, "install old=%p verify=%d arity=%u", (void *)old,
-                 (int)(method_getImplementation(ms[i]) == (IMP)(arity == 3 ? h755_ret1 : h755_ret2)), arity);
+                 (int)(method_getImplementation(ms[i]) == (IMP)(void *)(arity == 3 ? (void *)h755_ret1 : (void *)h755_ret2)), arity);
         caller("h755", sn, b);
         break;
     }

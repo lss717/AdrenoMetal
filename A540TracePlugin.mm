@@ -3725,6 +3725,96 @@ static bool h754_wanted(SEL s)
     for (unsigned k = 0; k < 8; ++k) if (!strcmp(n, exact[k])) return true;
     return !strncmp(n, "start", 5) && (n[5] == 0 || n[5] == ':' || (unsigned)(n[5] - 'a') < 26u);
 }
+/* H755: creation census. Two generic forwarders chosen by method arity (verified via
+ * method_getNumberOfArguments before replacing, so forwarding never mis-counts):
+ * h755_ret1 = (self,_cmd,arg) -> id; h755_ret2 = (self,_cmd,arg1,arg2) -> id.
+ * Factory +displayLinkWithTarget:selector: lives on the METACLASS (4 args incl.
+ * hidden self/_cmd); its second argument is a selector, first is the target object
+ * whose class name we log - that names WHO asked for a link. All rows log-then-forward. */
+struct H755Entry { SEL sel; unsigned arity; IMP orig; volatile unsigned hits; } gH755[8];
+static unsigned gH755Count;
+static id h755_ret1(id self, SEL _cmd, void *a1)
+{
+    id r = nil;
+    for (unsigned i = 0; i < gH755Count; ++i) {
+        if (gH755[i].sel != _cmd || gH755[i].arity != 3 || !gH755[i].orig) continue;
+        if (gH755[i].hits < 6u) {
+            gH755[i].hits++;
+            char b[160];
+            snprintf(b, sizeof b, "create n=%u self=%p a1=%p cls=%.40s",
+                     (unsigned)gH755[i].hits, (__bridge void *)self, a1,
+                     object_getClassName(self));
+            caller("h755", sel_getName(_cmd), b);
+        }
+        r = ((id (*)(id, SEL, void *))gH755[i].orig)(self, _cmd, a1);
+        return r;
+    }
+    return nil;
+}
+static id h755_ret2(id self, SEL _cmd, void *a1, void *a2)
+{
+    id r = nil;
+    for (unsigned i = 0; i < gH755Count; ++i) {
+        if (gH755[i].sel != _cmd || gH755[i].arity != 4 || !gH755[i].orig) continue;
+        if (gH755[i].hits < 6u) {
+            gH755[i].hits++;
+            char b[200];
+            snprintf(b, sizeof b, "create n=%u recv=%p target=%.40s sel=%.40s",
+                     (unsigned)gH755[i].hits, (__bridge void *)self,
+                     a1 ? object_getClassName((__bridge id)a1) : "-",
+                     a2 ? sel_getName((SEL)a2) : "-");
+            caller("h755", sel_getName(_cmd), b);
+        }
+        r = ((id (*)(id, SEL, void *, void *))gH755[i].orig)(self, _cmd, a1, a2);
+        return r;
+    }
+    return nil;
+}
+static void h755_dump_list(const char *tag, Class k, bool metaclass)
+{
+    Class mc = metaclass ? object_getClass(k) : k;
+    unsigned n = 0;
+    Method *ms = class_copyMethodList(mc, &n);
+    char ab[240];
+    for (unsigned part = 0; true; ++part) {
+        int used = snprintf(ab, sizeof ab, "%s n=%u part%u:", metaclass ? "cls" : "inst", n, part);
+        unsigned shown = 0;
+        for (unsigned i = 0; ms && i < n; ++i) {
+            if (part > 0 && (int)i < ((int)n + 1) / 2) continue;
+            if (part == 0 && (int)i >= ((int)n + 1) / 2) continue;
+            const char *sn = sel_getName(method_getName(ms[i]));
+            if (!sn) continue;
+            if (used + (int)strlen(sn) + 2 < (int)sizeof(ab) - 2)
+                used += snprintf(ab + used, sizeof(ab) - used, " %s", sn);
+            ++shown;
+        }
+        caller("h755", tag, ab);
+        if (part > 0 || n <= 1) break;
+    }
+    if (ms) free(ms);
+}
+static void h755_hook(Class mc, const char *name, unsigned wantArity)
+{
+    unsigned n = 0;
+    Method *ms = class_copyMethodList(mc, &n);
+    for (unsigned i = 0; ms && i < n && gH755Count < 8; ++i) {
+        SEL s = method_getName(ms[i]);
+        const char *sn = sel_getName(s);
+        if (!sn || strcmp(sn, name)) continue;
+        unsigned arity = (unsigned)method_getNumberOfArguments(ms[i]);
+        if (arity != wantArity) { char b[120]; snprintf(b, sizeof b, "install arity-mismatch=%u", arity); caller("h755", sn, b); break; }
+        IMP old = method_setImplementation(ms[i], (IMP)(arity == 3 ? h755_ret1 : h755_ret2));
+        gH755[gH755Count].sel = s; gH755[gH755Count].arity = arity;
+        gH755[gH755Count].orig = old; gH755[gH755Count].hits = 0;
+        ++gH755Count;
+        char b[140];
+        snprintf(b, sizeof b, "install old=%p verify=%d arity=%u", (void *)old,
+                 (int)(method_getImplementation(ms[i]) == (IMP)(arity == 3 ? h755_ret1 : h755_ret2)), arity);
+        caller("h755", sn, b);
+        break;
+    }
+    if (ms) free(ms);
+}
 
 __attribute__((constructor)) static void a540_early_display_probe(void)
 {
@@ -3740,7 +3830,7 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H754");
+    caller("builder", "build", "H755");
     /* H752 OBSERVATION ONLY: runtime ABI audit of the display-link classes.
      * Static QC metadata was unreadable through chained fixups and the two
      * frame-time selector strings behaved dead (responds=0/0 on d0, §579), so
@@ -3809,6 +3899,23 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
                 caller("h754", sel_getName(s), ib);
             }
             if (ms) free(ms);
+        }
+        /* H755: creation census in the same bb gate. Complete instance+metaclass
+         * lists (2 parts each), factory +displayLinkWithTarget:selector: on the
+         * metaclass (arity-4 incl. self/_cmd; logs the TARGET's class = who asked),
+         * and _initWithDisplayLinkItem: (arity-3 designated init). init-family names
+         * not yet listed stay unhooked until the dump lands (no blind arities). */
+        Class h755dl = objc_getClass("CADisplayLink");
+        Class h755mdl = objc_getClass("CAMetalDisplayLink");
+        if (h755dl) {
+            h755_dump_list("CADisplayLink", h755dl, false);
+            h755_dump_list("CADisplayLink", h755dl, true);
+            h755_hook(object_getClass(h755dl), "displayLinkWithTarget:selector:", 4);
+            h755_hook(h755dl, "_initWithDisplayLinkItem:", 3);
+        }
+        if (h755mdl) {
+            h755_dump_list("CAMetalDisplayLink", h755mdl, false);
+            h755_dump_list("CAMetalDisplayLink", h755mdl, true);
         }
     }
     /* H272j: dump the menus synchronously here.  The queues flush once the

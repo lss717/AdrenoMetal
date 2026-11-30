@@ -3705,7 +3705,43 @@ __attribute__((constructor)) static void a540_early_display_probe(void)
     /* H295: the addon is written into the Data volume only when the kernel thinks its
      * content differs, and H294 ran an older bundle without any trace of that.  Print a
      * build id maintained by hand so every boot says which plugin is actually loaded. */
-    caller("builder", "build", "H747");
+    caller("builder", "build", "H752");
+    /* H752 OBSERVATION ONLY: runtime ABI audit of the display-link classes.
+     * Static QC metadata was unreadable through chained fixups and the two
+     * frame-time selector strings behaved dead (responds=0/0 on d0, §579), so
+     * class existence + method lists are read LIVE here, once per process,
+     * in the two processes that could own a link (render server, SpringBoard).
+     * CAWindowServerDisplay + NSObject are the positive controls: their rows
+     * must show a non-trivial method list, else the audit itself is void.
+     * No hooks, no writes. */
+    if (name && (!strcmp(name, "backboardd") || !strcmp(name, "SpringBoard"))) {
+        static const char *h752Classes[] = {"CADisplayLink", "CAMetalDisplayLink",
+                                           "CAWindowServerDisplay", "NSObject"};
+        for (unsigned ci = 0; ci < 4; ++ci) {
+            Class k = objc_getClass(h752Classes[ci]);
+            char ab[248];
+            int used = snprintf(ab, sizeof ab, "cls=%d", k ? 1 : 0);
+            if (k) {
+                unsigned mc = 0;
+                Method *ms = class_copyMethodList(k, &mc);
+                used += snprintf(ab + used, sizeof ab - used, " methods=%u", mc);
+                static const char *want[] = {"start", "invalidate", "setPreferredFramesPerSecond:",
+                                            "initWithDisplay:", "display", "isRunning"};
+                for (unsigned w = 0; w < 6 && used < (int)sizeof(ab) - 24; ++w) {
+                    for (unsigned mi = 0; ms && mi < mc; ++mi) {
+                        SEL s = method_getName(ms[mi]);
+                        const char *sn = sel_getName(s);
+                        if (sn && !strcmp(sn, want[w])) {
+                            used += snprintf(ab + used, sizeof ab - used, " %d", w);
+                            break;
+                        }
+                    }
+                }
+                if (ms) free(ms);
+            }
+            caller("abi", h752Classes[ci], ab);
+        }
+    }
     /* H272j: dump the menus synchronously here.  The queues flush once the
      * accelerator connection exists, so these lines survive even when the boot dies
      * before the first timer would have fired (191-215 s in the last two runs). */

@@ -119,11 +119,31 @@ static IMP gSBHIconManagerLocalizedFolderNameOriginal;
 static IMP gSBHIconManagerDefaultWidgetIntentOriginal;
 static IMP gSBHIconModelSaveStateOriginal;
 static IMP gSBIconControllerPrepareTodayOriginal;
+static IMP gH848ShellActivateOriginal;
+static IMP gH848XPCRemoteTargetOriginal;
 static id gObservedApplication;
 static id gDidFinishLaunchingObserver;
 static id gWillEnterForegroundObserver;
 static id gDidBecomeActiveObserver;
 static bool gSetupReturnSamplerStarted;
+
+enum : uint32_t {
+    kH848ObserverLoaded = 1u << 0,
+    kH848ApplicationRun = 1u << 1,
+    kH848DidFinishEnter = 1u << 2,
+    kH848DidFinishReturn = 1u << 3,
+    kH848CompleteStartupEnter = 1u << 4,
+    kH848CompleteStartupReturn = 1u << 5,
+    kH848ShellActivateEnter = 1u << 6,
+    kH848ShellActivateReturn = 1u << 7,
+    kH848RemoteTargetNil = 1u << 8,
+    kH848RemoteTargetSet = 1u << 9,
+    kH848ShellHookInstalled = 1u << 10,
+    kH848RemoteHookInstalled = 1u << 11,
+};
+
+static volatile uint32_t gH848StageMask;
+static thread_local unsigned gH848ShellActivateDepth;
 
 static void snapshot(const char *phase, unsigned sample) __attribute__((unused));
 static void line(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -144,6 +164,32 @@ static void snapshot_windows(const char *scope, id owner, unsigned sample);
 static void schedule_h557_post_run_snapshot(void);
 static void census_ca_contexts(const char *why);
 static void census_once(const char *site);
+
+static void h848_stage_mark(uint32_t stage)
+{
+    __atomic_fetch_or(&gH848StageMask, stage, __ATOMIC_RELEASE);
+}
+
+static void *h848_stage_worker(void *context __unused)
+{
+    char thread_name[32];
+    for (;;) {
+        const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
+        snprintf(thread_name, sizeof thread_name, "H848S-%08x", stage);
+        (void) pthread_setname_np(thread_name);
+        sleep(1);
+    }
+    return NULL;
+}
+
+static void h848_start_stage_worker(void)
+{
+    h848_stage_mark(kH848ObserverLoaded);
+    pthread_t stage_thread;
+    if (pthread_create(&stage_thread, NULL, h848_stage_worker, NULL) == 0) {
+        (void) pthread_detach(stage_thread);
+    }
+}
 
 static BOOL trace_by_setup_assistant_needs_to_run(void)
 {
@@ -190,12 +236,14 @@ static id trace_application_shared_application(id self, SEL selector)
 static void trace_springboard_application_did_finish(
     id self, SEL selector, id notification)
 {
+    h848_stage_mark(kH848DidFinishEnter);
     line("event=h541_did_finish_enter pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
     h685_f_sync_calibration();
     line("event=h685_f_returned pid=%d", getpid());
     ((void (*)(id, SEL, id)) gSpringBoardApplicationDidFinishLaunching)(
         self, selector, notification);
+    h848_stage_mark(kH848DidFinishReturn);
     line("event=h541_did_finish_return pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
     line("event=h685_f_done pid=%d ran=%d", getpid(), 1);
@@ -296,6 +344,7 @@ static void h704_patch_block(id result, const char *cls)
  * NATIVE_TRAP_BLOCK line at the fault can be paired by object pointer. */
 static id trace_springboard_complete_startup(id self, SEL selector, id scene)
 {
+    h848_stage_mark(kH848CompleteStartupEnter);
     rearm_exception_reporters("complete-startup-enter");
     line("event=h557_complete_startup_enter pid=%d thread=%p main=%d scene=%p",
          getpid(), (void *) pthread_self(), pthread_main_np(),
@@ -332,6 +381,7 @@ static id trace_springboard_complete_startup(id self, SEL selector, id scene)
          (unsigned long)h700_words[0], (unsigned long)h700_words[1],
          (unsigned long)h700_words[2], h704_caught);
     h704_patch_block(result, h700_class);
+    h848_stage_mark(kH848CompleteStartupReturn);
     return result;
 }
 
@@ -617,6 +667,7 @@ static void h685_f_sync_calibration(void)
 
 static void trace_application_run(id self, SEL selector)
 {
+    h848_stage_mark(kH848ApplicationRun);
     rearm_exception_reporters("ui-run-enter");
     {
         static bool h685Added;
@@ -2725,6 +2776,30 @@ static void schedule_application_scene_probe(unsigned tick)
         });
 }
 
+static void trace_h848_shell_activate(id self, SEL selector, double interval)
+{
+    ++gH848ShellActivateDepth;
+    h848_stage_mark(kH848ShellActivateEnter);
+    if (gH848ShellActivateOriginal) {
+        ((void (*)(id, SEL, double)) gH848ShellActivateOriginal)(
+            self, selector, interval);
+    }
+    if (--gH848ShellActivateDepth == 0) {
+        h848_stage_mark(kH848ShellActivateReturn);
+    }
+}
+
+static id trace_h848_remote_target(id self, SEL selector)
+{
+    id target = gH848XPCRemoteTargetOriginal
+        ? ((id (*)(id, SEL)) gH848XPCRemoteTargetOriginal)(self, selector)
+        : nil;
+    if (gH848ShellActivateDepth != 0) {
+        h848_stage_mark(target ? kH848RemoteTargetSet : kH848RemoteTargetNil);
+    }
+    return target;
+}
+
 static bool install_instance_hook(Class cls, const char *name,
                                   IMP replacement, IMP *original)
 {
@@ -2910,6 +2985,16 @@ static void install_ca_event_hooks(void)
 
 static void install_h557_startup_hooks(void)
 {
+    Class bksShell = NSClassFromString(@"BKSSystemShellService");
+    Class nsxpcConnection = NSClassFromString(@"NSXPCConnection");
+    const bool h848ShellActivate = install_instance_hook(
+        bksShell, "_activateServerConnectionWithIdleSleepInterval:",
+        (IMP) trace_h848_shell_activate, &gH848ShellActivateOriginal);
+    const bool h848RemoteTarget = install_instance_hook(
+        nsxpcConnection, "remoteTarget", (IMP) trace_h848_remote_target,
+        &gH848XPCRemoteTargetOriginal);
+    if (h848ShellActivate) h848_stage_mark(kH848ShellHookInstalled);
+    if (h848RemoteTarget) h848_stage_mark(kH848RemoteHookInstalled);
     Class chronoServicesClass = NSClassFromString(@"CHSChronoServicesConnection");
     const bool completeStartup = install_instance_hook(
         NSClassFromString(@"SpringBoard"),
@@ -2998,6 +3083,9 @@ static void install_h557_startup_hooks(void)
          getpid(), completeStartup ? 1 : 0, uiControllerShared ? 1 : 0,
          iconControllerInit ? 1 : 0, chronoSubscribe ? 1 : 0,
          applicationRun ? 1 : 0);
+    line("event=h848_stage_hooks pid=%d shellClass=%d shellActivate=%d nsxpcClass=%d remoteTarget=%d",
+         getpid(), bksShell ? 1 : 0, h848ShellActivate ? 1 : 0,
+         nsxpcConnection ? 1 : 0, h848RemoteTarget ? 1 : 0);
     line("event=h579_chrono_assertion_stub_installed pid=%d class=%d added=%d",
          getpid(), chronoServicesClass ? 1 : 0, chronoAssertion ? 1 : 0);
     line("event=h585_activity_hooks pid=%d bsProxy=%d bsSend=%d centerInit=%d descriptors=%d content=%d budget=%d active=%d enabled=%d authInit=%d",
@@ -3460,7 +3548,8 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
     install_h557_startup_hooks();
     NSSetUncaughtExceptionHandler(trace_uncaught_exception);
     install_fatal_signal_reporters();
-    line("observer load process=%s pid=%d build=H718f", process, getpid());
+    line("observer load process=%s pid=%d build=H848", process, getpid());
+    h848_start_stage_worker();
     install_application_notifications();
     schedule_application_scene_probe(0);
 

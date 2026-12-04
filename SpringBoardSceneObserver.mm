@@ -3532,6 +3532,14 @@ static void *h539_state_reporter(void *context __unused)
     return NULL;
 }
 
+__attribute__((constructor(101), used)) static void h851_observer_image_enter(void)
+{
+    const char *process = getprogname();
+    if (!process || strncmp(process, "SpringBoard", 11)) return;
+    line("event=h851_observer_image_enter process=%s pid=%d build=H851 delivery=lc_load_dylib",
+         process, getpid());
+}
+
 __attribute__((constructor)) static void h481_observer_constructor(void)
 {
     const char *process = getprogname();
@@ -3569,7 +3577,7 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
     install_h557_startup_hooks();
     NSSetUncaughtExceptionHandler(trace_uncaught_exception);
     install_fatal_signal_reporters();
-    line("observer load process=%s pid=%d build=H850", process, getpid());
+    line("observer load process=%s pid=%d build=H851", process, getpid());
     install_application_notifications();
     schedule_application_scene_probe(0);
 

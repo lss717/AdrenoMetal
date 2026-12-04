@@ -140,6 +140,10 @@ enum : uint32_t {
     kH848RemoteTargetSet = 1u << 9,
     kH848ShellHookInstalled = 1u << 10,
     kH848RemoteHookInstalled = 1u << 11,
+    kH852CalibrationEnter = 1u << 12,
+    kH852CalibrationReturn = 1u << 13,
+    kH852OriginalDidFinishEnter = 1u << 14,
+    kH852OriginalDidFinishReturn = 1u << 15,
 };
 
 static volatile uint32_t gH848StageMask;
@@ -253,10 +257,14 @@ static void trace_springboard_application_did_finish(
     h848_stage_mark(kH848DidFinishEnter);
     line("event=h541_did_finish_enter pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
+    h848_stage_mark(kH852CalibrationEnter);
     h685_f_sync_calibration();
+    h848_stage_mark(kH852CalibrationReturn);
     line("event=h685_f_returned pid=%d", getpid());
+    h848_stage_mark(kH852OriginalDidFinishEnter);
     ((void (*)(id, SEL, id)) gSpringBoardApplicationDidFinishLaunching)(
         self, selector, notification);
+    h848_stage_mark(kH852OriginalDidFinishReturn);
     h848_stage_mark(kH848DidFinishReturn);
     line("event=h541_did_finish_return pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
@@ -3532,11 +3540,11 @@ static void *h539_state_reporter(void *context __unused)
     return NULL;
 }
 
-__attribute__((constructor(101), used)) static void h851_observer_image_enter(void)
+__attribute__((constructor(101), used)) static void h852_observer_image_enter(void)
 {
     const char *process = getprogname();
     if (!process || strncmp(process, "SpringBoard", 11)) return;
-    line("event=h851_observer_image_enter process=%s pid=%d build=H851 delivery=lc_load_dylib",
+    line("event=h852_observer_image_enter process=%s pid=%d build=H852 delivery=lc_load_dylib",
          process, getpid());
 }
 
@@ -3577,7 +3585,7 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
     install_h557_startup_hooks();
     NSSetUncaughtExceptionHandler(trace_uncaught_exception);
     install_fatal_signal_reporters();
-    line("observer load process=%s pid=%d build=H851", process, getpid());
+    line("observer load process=%s pid=%d build=H852", process, getpid());
     install_application_notifications();
     schedule_application_scene_probe(0);
 

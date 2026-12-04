@@ -143,7 +143,8 @@ enum : uint32_t {
 };
 
 static volatile uint32_t gH848StageMask;
-static thread_local unsigned gH848ShellActivateDepth;
+static pthread_key_t gH848ShellActivateKey;
+static bool gH848ShellActivateKeyReady;
 
 static void snapshot(const char *phase, unsigned sample) __attribute__((unused));
 static void line(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -168,6 +169,19 @@ static void census_once(const char *site);
 static void h848_stage_mark(uint32_t stage)
 {
     __atomic_fetch_or(&gH848StageMask, stage, __ATOMIC_RELEASE);
+}
+
+static unsigned h848_shell_activate_depth(void)
+{
+    if (!gH848ShellActivateKeyReady) return 0;
+    return (unsigned)(uintptr_t)pthread_getspecific(gH848ShellActivateKey);
+}
+
+static bool h848_set_shell_activate_depth(unsigned depth)
+{
+    if (!gH848ShellActivateKeyReady) return false;
+    return pthread_setspecific(gH848ShellActivateKey,
+                               (void *)(uintptr_t)depth) == 0;
 }
 
 static void *h848_stage_worker(void *context __unused)
@@ -2778,14 +2792,18 @@ static void schedule_application_scene_probe(unsigned tick)
 
 static void trace_h848_shell_activate(id self, SEL selector, double interval)
 {
-    ++gH848ShellActivateDepth;
+    const unsigned depth = h848_shell_activate_depth();
+    (void) h848_set_shell_activate_depth(depth + 1);
     h848_stage_mark(kH848ShellActivateEnter);
     if (gH848ShellActivateOriginal) {
         ((void (*)(id, SEL, double)) gH848ShellActivateOriginal)(
             self, selector, interval);
     }
-    if (--gH848ShellActivateDepth == 0) {
+    if (depth == 0) {
+        (void) h848_set_shell_activate_depth(0);
         h848_stage_mark(kH848ShellActivateReturn);
+    } else {
+        (void) h848_set_shell_activate_depth(depth);
     }
 }
 
@@ -2794,7 +2812,7 @@ static id trace_h848_remote_target(id self, SEL selector)
     id target = gH848XPCRemoteTargetOriginal
         ? ((id (*)(id, SEL)) gH848XPCRemoteTargetOriginal)(self, selector)
         : nil;
-    if (gH848ShellActivateDepth != 0) {
+    if (h848_shell_activate_depth() != 0) {
         h848_stage_mark(target ? kH848RemoteTargetSet : kH848RemoteTargetNil);
     }
     return target;
@@ -2985,6 +3003,7 @@ static void install_ca_event_hooks(void)
 
 static void install_h557_startup_hooks(void)
 {
+    gH848ShellActivateKeyReady = pthread_key_create(&gH848ShellActivateKey, NULL) == 0;
     Class bksShell = NSClassFromString(@"BKSSystemShellService");
     Class nsxpcConnection = NSClassFromString(@"NSXPCConnection");
     const bool h848ShellActivate = install_instance_hook(
@@ -3083,9 +3102,10 @@ static void install_h557_startup_hooks(void)
          getpid(), completeStartup ? 1 : 0, uiControllerShared ? 1 : 0,
          iconControllerInit ? 1 : 0, chronoSubscribe ? 1 : 0,
          applicationRun ? 1 : 0);
-    line("event=h848_stage_hooks pid=%d shellClass=%d shellActivate=%d nsxpcClass=%d remoteTarget=%d",
+    line("event=h848_stage_hooks pid=%d shellClass=%d shellActivate=%d nsxpcClass=%d remoteTarget=%d pthreadKey=%d",
          getpid(), bksShell ? 1 : 0, h848ShellActivate ? 1 : 0,
-         nsxpcConnection ? 1 : 0, h848RemoteTarget ? 1 : 0);
+         nsxpcConnection ? 1 : 0, h848RemoteTarget ? 1 : 0,
+         gH848ShellActivateKeyReady ? 1 : 0);
     line("event=h579_chrono_assertion_stub_installed pid=%d class=%d added=%d",
          getpid(), chronoServicesClass ? 1 : 0, chronoAssertion ? 1 : 0);
     line("event=h585_activity_hooks pid=%d bsProxy=%d bsSend=%d centerInit=%d descriptors=%d content=%d budget=%d active=%d enabled=%d authInit=%d",
@@ -3515,13 +3535,14 @@ static void *h539_state_reporter(void *context __unused)
 __attribute__((constructor)) static void h481_observer_constructor(void)
 {
     const char *process = getprogname();
-    line("event=h513_constructor_enter process=%s pid=%d",
-         process ? process : "?", getpid());
     if (!process || strncmp(process, "SpringBoard", 11)) {
         line("event=h513_constructor_skip process=%s pid=%d reason=process-filter",
              process ? process : "?", getpid());
         return;
     }
+    h848_start_stage_worker();
+    line("event=h513_constructor_enter process=%s pid=%d",
+         process ? process : "?", getpid());
     line("event=h513_constructor_accepted process=%s pid=%d",
          process, getpid());
     gPreviousTerminateHandler = std::set_terminate(trace_cxx_terminate);
@@ -3548,8 +3569,7 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
     install_h557_startup_hooks();
     NSSetUncaughtExceptionHandler(trace_uncaught_exception);
     install_fatal_signal_reporters();
-    line("observer load process=%s pid=%d build=H848", process, getpid());
-    h848_start_stage_worker();
+    line("observer load process=%s pid=%d build=H850", process, getpid());
     install_application_notifications();
     schedule_application_scene_probe(0);
 

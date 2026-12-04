@@ -151,7 +151,36 @@ enum : uint32_t {
     kH853DidFinishStackCaptured = 1u << 17,
 };
 
+enum : uint32_t {
+    kH858StepConstructorEnterLine = 1,
+    kH858StepConstructorAcceptedLine = 2,
+    kH858StepObserverLoadedReservedLine = 3,
+    kH858StepFrontBoardServices = 4,
+    kH858StepManagedConfiguration = 5,
+    kH858StepSystemStatus = 6,
+    kH858StepSystemStatusServer = 7,
+    kH858StepChronoServices = 8,
+    kH858StepBoardServices = 9,
+    kH858StepActivityKit = 10,
+    kH858StepQuartzCore = 11,
+    kH858StepCAEventHooks = 12,
+    kH858StepCAObserverAnchor = 13,
+    kH858StepGOTRebind = 14,
+    kH858StepStartupHooks = 15,
+    kH858StepObserverLoadLine = 16,
+    kH858StepApplicationNotifications = 17,
+    kH858StepSceneProbe = 18,
+    kH858StepReporterThread = 19,
+    kH858StepComplete = 20,
+    kH858StepSetTerminate = 21,
+    kH858StepNSSetUncaughtHandler = 22,
+    kH858StepFatalSignalReporters = 23,
+};
+
 static volatile uint32_t gH848StageMask;
+// H858: low two bits are 0/not-started, 1/entered, 2/returned; upper bits are
+// the enum step. The existing H848 stage bitmap remains unchanged.
+static volatile uint32_t gH858ConstructorTrace;
 static pthread_key_t gH848ShellActivateKey;
 static bool gH848ShellActivateKeyReady;
 
@@ -182,6 +211,12 @@ static void h848_stage_mark(uint32_t stage)
     __atomic_fetch_or(&gH848StageMask, stage, __ATOMIC_RELEASE);
 }
 
+static void h858_constructor_trace(uint32_t step, uint32_t state)
+{
+    __atomic_store_n(&gH858ConstructorTrace, (step << 2) | (state & 3U),
+                     __ATOMIC_RELEASE);
+}
+
 static unsigned h848_shell_activate_depth(void)
 {
     if (!gH848ShellActivateKeyReady) return 0;
@@ -198,9 +233,14 @@ static bool h848_set_shell_activate_depth(unsigned depth)
 static void *h848_stage_worker(void *context __unused)
 {
     char thread_name[32];
+    static_assert(sizeof(thread_name) >= 20,
+                  "H858 thread name must hold the stage bitmap and constructor state");
     for (;;) {
         const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
-        snprintf(thread_name, sizeof thread_name, "H848S-%08x", stage);
+        const uint32_t constructor_trace =
+            __atomic_load_n(&gH858ConstructorTrace, __ATOMIC_ACQUIRE);
+        snprintf(thread_name, sizeof thread_name, "H848S-%08x-C%02u%u",
+                 stage, constructor_trace >> 2, constructor_trace & 3U);
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -3617,7 +3657,7 @@ __attribute__((constructor(101), used)) static void h852_observer_image_enter(vo
 {
     const char *process = getprogname();
     if (!process || strncmp(process, "SpringBoard", 11)) return;
-    line("event=h853_observer_image_enter process=%s pid=%d build=H853 delivery=lc_load_dylib",
+    line("event=h853_observer_image_enter process=%s pid=%d build=H858 delivery=lc_load_dylib",
          process, getpid());
 }
 
@@ -3630,43 +3670,88 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
         return;
     }
     h848_start_stage_worker();
+    h858_constructor_trace(kH858StepConstructorEnterLine, 1);
     line("event=h513_constructor_enter process=%s pid=%d",
          process ? process : "?", getpid());
+    h858_constructor_trace(kH858StepConstructorEnterLine, 2);
+    h858_constructor_trace(kH858StepConstructorAcceptedLine, 1);
     line("event=h513_constructor_accepted process=%s pid=%d",
          process, getpid());
+    h858_constructor_trace(kH858StepConstructorAcceptedLine, 2);
+    h858_constructor_trace(kH858StepSetTerminate, 1);
     gPreviousTerminateHandler = std::set_terminate(trace_cxx_terminate);
+    h858_constructor_trace(kH858StepSetTerminate, 2);
+    h858_constructor_trace(kH858StepObserverLoadedReservedLine, 1);
     line_reserved("event=h572_observer_loaded process=%s pid=%d terminate=%d",
                   process, getpid(), gPreviousTerminateHandler ? 1 : 0);
+    h858_constructor_trace(kH858StepObserverLoadedReservedLine, 2);
+    h858_constructor_trace(kH858StepFrontBoardServices, 1);
     dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",
            RTLD_NOW);
+    h858_constructor_trace(kH858StepFrontBoardServices, 2);
+    h858_constructor_trace(kH858StepManagedConfiguration, 1);
     dlopen("/System/Library/PrivateFrameworks/ManagedConfiguration.framework/ManagedConfiguration",
            RTLD_NOW);
+    h858_constructor_trace(kH858StepManagedConfiguration, 2);
+    h858_constructor_trace(kH858StepSystemStatus, 1);
     dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus",
            RTLD_NOW);
+    h858_constructor_trace(kH858StepSystemStatus, 2);
+    h858_constructor_trace(kH858StepSystemStatusServer, 1);
     dlopen("/System/Library/PrivateFrameworks/SystemStatusServer.framework/SystemStatusServer",
            RTLD_NOW);
+    h858_constructor_trace(kH858StepSystemStatusServer, 2);
+    h858_constructor_trace(kH858StepChronoServices, 1);
     dlopen("/System/Library/PrivateFrameworks/ChronoServices.framework/ChronoServices",
            RTLD_NOW);
+    h858_constructor_trace(kH858StepChronoServices, 2);
+    h858_constructor_trace(kH858StepBoardServices, 1);
     dlopen("/System/Library/PrivateFrameworks/BoardServices.framework/BoardServices",
            RTLD_NOW);
+    h858_constructor_trace(kH858StepBoardServices, 2);
+    h858_constructor_trace(kH858StepActivityKit, 1);
     dlopen("/System/Library/Frameworks/ActivityKit.framework/ActivityKit",
            RTLD_NOW);
+    h858_constructor_trace(kH858StepActivityKit, 2);
+    h858_constructor_trace(kH858StepQuartzCore, 1);
     dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
+    h858_constructor_trace(kH858StepQuartzCore, 2);
+    h858_constructor_trace(kH858StepCAEventHooks, 1);
     install_ca_event_hooks();
+    h858_constructor_trace(kH858StepCAEventHooks, 2);
+    h858_constructor_trace(kH858StepCAObserverAnchor, 1);
     h672_install_ca_observer_anchor();
+    h858_constructor_trace(kH858StepCAObserverAnchor, 2);
+    h858_constructor_trace(kH858StepGOTRebind, 1);
     install_h674_got_rebinding();
+    h858_constructor_trace(kH858StepGOTRebind, 2);
+    h858_constructor_trace(kH858StepStartupHooks, 1);
     install_h557_startup_hooks();
+    h858_constructor_trace(kH858StepStartupHooks, 2);
+    h858_constructor_trace(kH858StepNSSetUncaughtHandler, 1);
     NSSetUncaughtExceptionHandler(trace_uncaught_exception);
+    h858_constructor_trace(kH858StepNSSetUncaughtHandler, 2);
+    h858_constructor_trace(kH858StepFatalSignalReporters, 1);
     install_fatal_signal_reporters();
-    line("observer load process=%s pid=%d build=H853", process, getpid());
+    h858_constructor_trace(kH858StepFatalSignalReporters, 2);
+    h858_constructor_trace(kH858StepObserverLoadLine, 1);
+    line("observer load process=%s pid=%d build=H858 event=h858_constructor_stage", process, getpid());
+    h858_constructor_trace(kH858StepObserverLoadLine, 2);
+    h858_constructor_trace(kH858StepApplicationNotifications, 1);
     install_application_notifications();
+    h858_constructor_trace(kH858StepApplicationNotifications, 2);
+    h858_constructor_trace(kH858StepSceneProbe, 1);
     schedule_application_scene_probe(0);
+    h858_constructor_trace(kH858StepSceneProbe, 2);
 
     pthread_t reporter;
+    h858_constructor_trace(kH858StepReporterThread, 1);
     if (pthread_create(&reporter, NULL, h539_state_reporter, NULL) == 0) {
         (void) pthread_detach(reporter);
     } else {
         line_reserved("event=h572_observer_alive_thread_failed pid=%d",
                       getpid());
     }
+    h858_constructor_trace(kH858StepReporterThread, 2);
+    h858_constructor_trace(kH858StepComplete, 2);
 }

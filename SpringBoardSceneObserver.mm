@@ -126,6 +126,9 @@ static id gDidFinishLaunchingObserver;
 static id gWillEnterForegroundObserver;
 static id gDidBecomeActiveObserver;
 static bool gSetupReturnSamplerStarted;
+static bool gH853DidFinishSamplerStarted;
+static volatile int gH853DidFinishReturned;
+static volatile uint64_t gH853DidFinishMainTid;
 
 enum : uint32_t {
     kH848ObserverLoaded = 1u << 0,
@@ -144,6 +147,8 @@ enum : uint32_t {
     kH852CalibrationReturn = 1u << 13,
     kH852OriginalDidFinishEnter = 1u << 14,
     kH852OriginalDidFinishReturn = 1u << 15,
+    kH853DidFinishSamplerStarted = 1u << 16,
+    kH853DidFinishStackCaptured = 1u << 17,
 };
 
 static volatile uint32_t gH848StageMask;
@@ -169,6 +174,8 @@ static void snapshot_windows(const char *scope, id owner, unsigned sample);
 static void schedule_h557_post_run_snapshot(void);
 static void census_ca_contexts(const char *why);
 static void census_once(const char *site);
+static void h655_walk(unsigned delay, uint64_t pc, uint64_t lr, uint64_t fp);
+static void h657_pending_ipc(unsigned delay, const arm_thread_state64_t *state);
 
 static void h848_stage_mark(uint32_t stage)
 {
@@ -251,6 +258,70 @@ static id trace_application_shared_application(id self, SEL selector)
     return application;
 }
 
+static void *h853_did_finish_sampler(void *context)
+{
+    const mach_port_t thread = (mach_port_t)(uintptr_t)context;
+    const uint64_t tid = __atomic_load_n(&gH853DidFinishMainTid,
+                                         __ATOMIC_ACQUIRE);
+    static const unsigned delays[] = { 1, 5, 15, 30, 60, 120 };
+    static const unsigned stack_delays[] = { 5, 30, 120 };
+    unsigned previous = 0;
+    line("event=h853_did_finish_sampler_thread pid=%d tid=%llu thread_port=0x%x",
+         getpid(), (unsigned long long)tid, thread);
+    for (unsigned index = 0; index < sizeof(delays) / sizeof(delays[0]); ++index) {
+        if (__atomic_load_n(&gH853DidFinishReturned, __ATOMIC_ACQUIRE)) break;
+        usleep((useconds_t)(delays[index] - previous) * 1000000);
+        previous = delays[index];
+
+        arm_thread_state64_t state = {};
+        mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+        const kern_return_t status = thread_get_state(
+            thread, ARM_THREAD_STATE64, (thread_state_t)&state, &count);
+        line("event=h853_did_finish_sample pid=%d tid=%llu delay=%u kr=0x%x count=%u pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx",
+             getpid(), (unsigned long long)tid, delays[index], status,
+             (unsigned)count, (unsigned long long)state.__pc,
+             (unsigned long long)state.__lr, (unsigned long long)state.__sp,
+             (unsigned long long)state.__fp);
+        if (status != KERN_SUCCESS) continue;
+
+        bool want_stack = false;
+        for (unsigned s = 0; s < sizeof(stack_delays) / sizeof(stack_delays[0]); ++s) {
+            if (delays[index] == stack_delays[s]) {
+                want_stack = true;
+                break;
+            }
+        }
+        if (want_stack) {
+            h657_pending_ipc(delays[index], &state);
+            h655_walk(delays[index], state.__pc, state.__lr, state.__fp);
+            h848_stage_mark(kH853DidFinishStackCaptured);
+        }
+    }
+    return NULL;
+}
+
+static void h853_start_did_finish_sampler(void)
+{
+    if (gH853DidFinishSamplerStarted) return;
+    gH853DidFinishSamplerStarted = true;
+
+    uint64_t tid = 0;
+    (void) pthread_threadid_np(NULL, &tid);
+    __atomic_store_n(&gH853DidFinishMainTid, tid, __ATOMIC_RELEASE);
+    const mach_port_t main_thread = pthread_mach_thread_np(pthread_self());
+    pthread_t sampler;
+    if (pthread_create(&sampler, NULL, h853_did_finish_sampler,
+                       (void *)(uintptr_t)main_thread) == 0) {
+        (void) pthread_detach(sampler);
+        h848_stage_mark(kH853DidFinishSamplerStarted);
+        line("event=h853_did_finish_sampler_start pid=%d tid=%llu thread_port=0x%x",
+             getpid(), (unsigned long long)tid, main_thread);
+    } else {
+        line("event=h853_did_finish_sampler_start_failed pid=%d tid=%llu",
+             getpid(), (unsigned long long)tid);
+    }
+}
+
 static void trace_springboard_application_did_finish(
     id self, SEL selector, id notification)
 {
@@ -262,8 +333,10 @@ static void trace_springboard_application_did_finish(
     h848_stage_mark(kH852CalibrationReturn);
     line("event=h685_f_returned pid=%d", getpid());
     h848_stage_mark(kH852OriginalDidFinishEnter);
+    h853_start_did_finish_sampler();
     ((void (*)(id, SEL, id)) gSpringBoardApplicationDidFinishLaunching)(
         self, selector, notification);
+    __atomic_store_n(&gH853DidFinishReturned, 1, __ATOMIC_RELEASE);
     h848_stage_mark(kH852OriginalDidFinishReturn);
     h848_stage_mark(kH848DidFinishReturn);
     line("event=h541_did_finish_return pid=%d thread=%p main=%d",
@@ -3544,7 +3617,7 @@ __attribute__((constructor(101), used)) static void h852_observer_image_enter(vo
 {
     const char *process = getprogname();
     if (!process || strncmp(process, "SpringBoard", 11)) return;
-    line("event=h852_observer_image_enter process=%s pid=%d build=H852 delivery=lc_load_dylib",
+    line("event=h853_observer_image_enter process=%s pid=%d build=H853 delivery=lc_load_dylib",
          process, getpid());
 }
 
@@ -3585,7 +3658,7 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
     install_h557_startup_hooks();
     NSSetUncaughtExceptionHandler(trace_uncaught_exception);
     install_fatal_signal_reporters();
-    line("observer load process=%s pid=%d build=H852", process, getpid());
+    line("observer load process=%s pid=%d build=H853", process, getpid());
     install_application_notifications();
     schedule_application_scene_probe(0);
 

@@ -246,7 +246,7 @@ extern "C" bool dispatch_mach_mig_demux(
     size_t count, void *message);
 extern "C" mach_msg_header_t *dispatch_mach_msg_get_msg(void *message,
                                                          size_t *size);
-extern "C" void __BKHIDNoteUserEventOccurredOnDisplay(void *display);
+extern "C" void _BKHIDNoteUserEventOccurredOnDisplay(void *display);
 
 extern "C" mach_port_t h859_gs_register(const char *service)
 {
@@ -336,7 +336,7 @@ static const DyldInterpose gH859Interpose[] = {
     {(const void *)h859_dispatch_mach_connect, (const void *)dispatch_mach_connect},
     {(const void *)h859_dispatch_mach_mig_demux, (const void *)dispatch_mach_mig_demux},
     {(const void *)h877_bkhid_note_user_event,
-     (const void *)__BKHIDNoteUserEventOccurredOnDisplay},
+     (const void *)_BKHIDNoteUserEventOccurredOnDisplay},
 };
 
 __attribute__((constructor(101), used)) static void h859_backboardd_observer_load(void)

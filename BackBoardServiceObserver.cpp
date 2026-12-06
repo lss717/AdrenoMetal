@@ -7,6 +7,7 @@
 // console I/O is intentionally kept off the registration and dispatch paths.
 
 #include <fcntl.h>
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/message.h>
@@ -22,7 +23,7 @@ extern "C" const char *getprogname(void);
 
 namespace {
 
-constexpr const char kBuild[] = "H859_BBSVC";
+constexpr const char kBuild[] = "H877_BBSVC";
 constexpr const char kService[] = "com.apple.backboard.display.services";
 constexpr uint32_t kTargetMessageId = 0x5b9173;
 constexpr uint32_t kRingCapacity = 32;
@@ -35,7 +36,12 @@ enum EventKind : uint32_t {
     kEventConnectReturn = 5,
     kEventDemuxEnter = 6,
     kEventDemuxReturn = 7,
+    kEventUserEvent = 8,
 };
+
+constexpr uint32_t kH877Loaded = 1u << 0;
+constexpr uint32_t kH877NoteHookResolved = 1u << 1;
+constexpr uint32_t kH877NoteCalled = 1u << 2;
 
 struct Event {
     volatile uint32_t published;
@@ -61,6 +67,8 @@ static volatile uint32_t gOutputFailures;
 static volatile uint32_t gRegisteredServicePort;
 static volatile int gWakeRead = -1;
 static volatile int gWakeWrite = -1;
+static volatile uint32_t gH877Mask;
+static void (*gH877NoteOriginal)(void *);
 
 static uint64_t now_ns(void)
 {
@@ -159,6 +167,7 @@ static const char *event_name(uint32_t kind)
     case kEventConnectReturn: return "connect_return";
     case kEventDemuxEnter: return "demux_enter";
     case kEventDemuxReturn: return "demux_return";
+    case kEventUserEvent: return "user_event";
     default: return "unknown";
     }
 }
@@ -206,10 +215,13 @@ static void drain_events(int output)
 
 static void *reporter_thread(void *)
 {
-    (void)pthread_setname_np("H859BBSvc");
+    char stage_name[32];
     int output = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
     if (output < 0) output = STDERR_FILENO;
     for (;;) {
+        snprintf(stage_name, sizeof stage_name, "H877BK-%08x",
+                 __atomic_load_n(&gH877Mask, __ATOMIC_ACQUIRE));
+        (void)pthread_setname_np(stage_name);
         drain_events(output);
         char wake[32];
         const int read_fd = __atomic_load_n(&gWakeRead, __ATOMIC_ACQUIRE);
@@ -234,6 +246,7 @@ extern "C" bool dispatch_mach_mig_demux(
     size_t count, void *message);
 extern "C" mach_msg_header_t *dispatch_mach_msg_get_msg(void *message,
                                                          size_t *size);
+extern "C" void __BKHIDNoteUserEventOccurredOnDisplay(void *display);
 
 extern "C" mach_port_t h859_gs_register(const char *service)
 {
@@ -299,6 +312,19 @@ extern "C" bool h859_dispatch_mach_mig_demux(
     return result;
 }
 
+extern "C" void h877_bkhid_note_user_event(void *display)
+{
+    const uint32_t previous =
+        __atomic_fetch_or(&gH877Mask, kH877NoteCalled, __ATOMIC_RELEASE);
+    if (!(previous & kH877NoteCalled)) {
+        record_event(kEventUserEvent, "bkhid-user-event", 0,
+                     (uint64_t)(uintptr_t)display, 0, 0, 0, 0, 0);
+    }
+    void (*original)(void *) =
+        __atomic_load_n(&gH877NoteOriginal, __ATOMIC_ACQUIRE);
+    if (original) original(display);
+}
+
 struct DyldInterpose {
     const void *replacement;
     const void *replacee;
@@ -309,12 +335,23 @@ static const DyldInterpose gH859Interpose[] = {
     {(const void *)h859_gs_register, (const void *)GSRegisterPurpleNamedPort},
     {(const void *)h859_dispatch_mach_connect, (const void *)dispatch_mach_connect},
     {(const void *)h859_dispatch_mach_mig_demux, (const void *)dispatch_mach_mig_demux},
+    {(const void *)h877_bkhid_note_user_event,
+     (const void *)__BKHIDNoteUserEventOccurredOnDisplay},
 };
 
 __attribute__((constructor(101), used)) static void h859_backboardd_observer_load(void)
 {
     const char *name = getprogname();
     if (!name || strcmp(name, "backboardd") != 0) return;
+
+    __atomic_fetch_or(&gH877Mask, kH877Loaded, __ATOMIC_RELEASE);
+    void *original = dlsym(RTLD_NEXT, "__BKHIDNoteUserEventOccurredOnDisplay");
+    __atomic_store_n(&gH877NoteOriginal,
+                     reinterpret_cast<void (*)(void *)>(original),
+                     __ATOMIC_RELEASE);
+    if (original) {
+        __atomic_fetch_or(&gH877Mask, kH877NoteHookResolved, __ATOMIC_RELEASE);
+    }
 
     int wake[2] = {-1, -1};
     if (pipe(wake) == 0) {

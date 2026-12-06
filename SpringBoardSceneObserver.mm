@@ -87,6 +87,7 @@ static IMP gSpringBoardUIControllerSharedOriginal;
 static IMP gSpringBoardIconControllerInitOriginal;
 static IMP gChronoServicesSubscribeOriginal;
 static IMP gApplicationRunOriginal;
+static IMP gApplicationSendEventOriginal;
 static IMP gSpringBoardApplicationDidFinishLaunching;
 static IMP gSpringBoardStartSystemStatusServer;
 static IMP gMCProfileConnectionWaitForMigration;
@@ -178,6 +179,7 @@ enum : uint32_t {
 };
 
 static volatile uint32_t gH848StageMask;
+static volatile uint32_t gH877UIEventMask;
 // H858: low two bits are 0/not-started, 1/entered, 2/returned; upper bits are
 // the enum step. The existing H848 stage bitmap remains unchanged.
 static volatile uint32_t gH858ConstructorTrace;
@@ -195,6 +197,8 @@ static id read_object(id object, const char *name);
 static bool read_integer(id object, const char *name, unsigned long long *value);
 static void trace_uncaught_exception(NSException *exception);
 static void trace_cxx_terminate();
+static void trace_application_send_event(id self, SEL selector, id event);
+static void trace_window_send_event(id self, SEL selector, id event);
 static void rearm_exception_reporters(const char *site);
 static void h685_f_sync_calibration(void);
 static void schedule_application_scene_probe(unsigned tick);
@@ -239,8 +243,9 @@ static void *h848_stage_worker(void *context __unused)
         const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
         const uint32_t constructor_trace =
             __atomic_load_n(&gH858ConstructorTrace, __ATOMIC_ACQUIRE);
-        snprintf(thread_name, sizeof thread_name, "H848S-%08x-C%02u%u",
-                 stage, constructor_trace >> 2, constructor_trace & 3U);
+        snprintf(thread_name, sizeof thread_name, "H848S-%08x-C%02u%u-U%02x",
+                 stage, constructor_trace >> 2, constructor_trace & 3U,
+                 __atomic_load_n(&gH877UIEventMask, __ATOMIC_ACQUIRE));
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -2283,6 +2288,7 @@ static IMP gTransactionFlushAsRunLoopObserver;
 static IMP gWindowSetHidden;
 static IMP gWindowMakeKeyAndVisible;
 static IMP gWindowSceneDidBecomeVisible;
+static IMP gWindowSendEventOriginal;
 
 static void trace_layer_host_context_id(id self, SEL selector, uint32_t contextId)
 {
@@ -2764,12 +2770,15 @@ static void trace_window_set_hidden(id self, SEL selector,
 {
     ((void (*)(id, SEL, BOOL, BOOL)) gWindowSetHidden)(
         self, selector, hidden, forced);
+    __atomic_fetch_or(&gH877UIEventMask, hidden ? (1u << 4) : (1u << 5),
+                      __ATOMIC_RELEASE);
     log_window_visibility("uiwindow_set_hidden", self, !hidden);
 }
 
 static void trace_window_make_key_visible(id self, SEL selector)
 {
     ((void (*)(id, SEL)) gWindowMakeKeyAndVisible)(self, selector);
+    __atomic_fetch_or(&gH877UIEventMask, 1u << 5, __ATOMIC_RELEASE);
     log_window_visibility("uiwindow_make_key_visible", self, YES);
 }
 
@@ -2777,7 +2786,24 @@ static void trace_window_scene_visible(id self, SEL selector, id window)
 {
     ((void (*)(id, SEL, id)) gWindowSceneDidBecomeVisible)(
         self, selector, window);
+    __atomic_fetch_or(&gH877UIEventMask, 1u << 5, __ATOMIC_RELEASE);
     log_window_visibility("uiwindow_scene_visible", window, YES);
+}
+
+static void trace_application_send_event(id self, SEL selector, id event)
+{
+    __atomic_fetch_or(&gH877UIEventMask, 1u << 0, __ATOMIC_RELEASE);
+    if (event) __atomic_fetch_or(&gH877UIEventMask, 1u << 6, __ATOMIC_RELEASE);
+    ((void (*)(id, SEL, id)) gApplicationSendEventOriginal)(self, selector, event);
+    __atomic_fetch_or(&gH877UIEventMask, 1u << 1, __ATOMIC_RELEASE);
+}
+
+static void trace_window_send_event(id self, SEL selector, id event)
+{
+    __atomic_fetch_or(&gH877UIEventMask, 1u << 2, __ATOMIC_RELEASE);
+    if (event) __atomic_fetch_or(&gH877UIEventMask, 1u << 7, __ATOMIC_RELEASE);
+    ((void (*)(id, SEL, id)) gWindowSendEventOriginal)(self, selector, event);
+    __atomic_fetch_or(&gH877UIEventMask, 1u << 3, __ATOMIC_RELEASE);
 }
 
 static void log_root_window_state(const char *phase) __attribute__((unused));
@@ -3014,6 +3040,21 @@ static void install_ca_event_hooks(void)
         applicationClass, "sharedApplication",
         (IMP) trace_application_shared_application,
         &gApplicationSharedApplication);
+    const bool applicationSendEvent = install_instance_hook(
+        applicationClass, "sendEvent:", (IMP) trace_application_send_event,
+        &gApplicationSendEventOriginal);
+    const bool windowSendEvent = install_instance_hook(
+        window, "sendEvent:", (IMP) trace_window_send_event,
+        &gWindowSendEventOriginal);
+    if (applicationSendEvent) {
+        __atomic_fetch_or(&gH877UIEventMask, 1u << 8, __ATOMIC_RELEASE);
+    }
+    if (windowSendEvent) {
+        __atomic_fetch_or(&gH877UIEventMask, 1u << 9, __ATOMIC_RELEASE);
+    }
+    line_reserved("event=h877_input_hooks pid=%d app=%d window=%d",
+                  getpid(), applicationSendEvent ? 1 : 0,
+                  windowSendEvent ? 1 : 0);
     Class springboard = NSClassFromString(@"SpringBoard");
     const bool springboardStatusServerSkipped = install_instance_hook(
         springboard, "_startSystemStatusServerAndFriends",

@@ -19,8 +19,6 @@
 #include <string.h>
 #include <unistd.h>
 
-extern "C" const char *getprogname(void);
-
 namespace {
 
 constexpr const char kBuild[] = "H877_BBSVC";
@@ -341,9 +339,7 @@ static const DyldInterpose gH859Interpose[] = {
 
 __attribute__((constructor(101), used)) static void h859_backboardd_observer_load(void)
 {
-    const char *name = getprogname();
-    if (!name || strcmp(name, "backboardd") != 0) return;
-
+    report_setup_failure("constructor_enter");
     __atomic_fetch_or(&gH877Mask, kH877Loaded, __ATOMIC_RELEASE);
     void *original = dlsym(RTLD_NEXT, "__BKHIDNoteUserEventOccurredOnDisplay");
     __atomic_store_n(&gH877NoteOriginal,

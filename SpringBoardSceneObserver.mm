@@ -243,7 +243,7 @@ static void *h848_stage_worker(void *context __unused)
         const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
         const uint32_t constructor_trace =
             __atomic_load_n(&gH858ConstructorTrace, __ATOMIC_ACQUIRE);
-        snprintf(thread_name, sizeof thread_name, "H848S-%08x-C%02u%u-U%02x",
+        snprintf(thread_name, sizeof thread_name, "H848S-%08x-C%02u%u-U%04x",
                  stage, constructor_trace >> 2, constructor_trace & 3U,
                  __atomic_load_n(&gH877UIEventMask, __ATOMIC_ACQUIRE));
         (void) pthread_setname_np(thread_name);

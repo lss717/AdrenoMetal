@@ -151,6 +151,13 @@ enum : uint32_t {
     kH852OriginalDidFinishReturn = 1u << 15,
     kH853DidFinishSamplerStarted = 1u << 16,
     kH853DidFinishStackCaptured = 1u << 17,
+    kH884TextSnapshot = 1u << 18,
+    kH884TextCandidate = 1u << 19,
+    kH884TextStateLogged = 1u << 20,
+    kH884TextVisible = 1u << 21,
+    kH884LayerCommit = 1u << 22,
+    kH884TxFlush = 1u << 23,
+    kH884ContextBound = 1u << 24,
 };
 
 enum : uint32_t {
@@ -183,6 +190,12 @@ static volatile uint32_t gH848StageMask;
 static volatile uint32_t gH877UIEventMask;
 static volatile uint32_t gH883TextTrace;
 static volatile uint32_t gH883ProbeRuns;
+static volatile uint32_t gH884SnapshotPasses;
+static volatile uint32_t gH884RecordedObjects;
+static volatile uint32_t gH884LoggedCommits;
+static volatile uint32_t gH884LoggedFlushes;
+static volatile uint32_t gH884LoggedContexts;
+static bool gH884ObserveOnly;
 // H858: low two bits are 0/not-started, 1/entered, 2/returned; upper bits are
 // the enum step. The existing H848 stage bitmap remains unchanged.
 static volatile uint32_t gH858ConstructorTrace;
@@ -207,6 +220,10 @@ static void h685_f_sync_calibration(void);
 static void schedule_application_scene_probe(unsigned tick);
 static void log_application_scene_state(const char *phase);
 static void snapshot_windows(const char *scope, id owner, unsigned sample);
+static void h884_record_text_object(const char *scope, unsigned window_index,
+                                    unsigned view_index, unsigned depth,
+                                    id object, const char *role);
+static void h884_text_snapshot(const char *phase);
 static void schedule_h557_post_run_snapshot(void);
 static void census_ca_contexts(const char *why);
 static void census_once(const char *site);
@@ -2221,21 +2238,32 @@ static void snapshot_layer_tree(const char *scope, unsigned windowIndex,
     const uintptr_t address = (uintptr_t) layer;
     for (unsigned index = 0; index < depth; ++index) {
         if (gLayerTrail[index] == address) {
-            line("hierarchy=layer scope=%s/%u view=%u depth=%u class=%s cycle=1",
-                 scope, windowIndex, viewIndex, depth,
-                 object_getClassName(layer));
+            if (!gH884ObserveOnly)
+                line("hierarchy=layer scope=%s/%u view=%u depth=%u class=%s cycle=1",
+                     scope, windowIndex, viewIndex, depth,
+                     object_getClassName(layer));
             return;
         }
     }
     gLayerTrail[depth] = address;
     --*budget;
     const char *layerClass = object_getClassName(layer);
+    h884_record_text_object(scope, windowIndex, viewIndex, depth, layer, "layer");
     id contents = read_object(layer, "contents");
     id sublayers = normalized_collection(read_object(layer, "sublayers"));
     unsigned long long count = collection_count(sublayers);
-    line("hierarchy=layer scope=%s/%u view=%u depth=%u class=%s contents=%d sublayers=%llu",
-         scope, windowIndex, viewIndex, depth, layerClass,
-         contents ? 1 : 0, count);
+    if (!gH884ObserveOnly)
+        line("hierarchy=layer scope=%s/%u view=%u depth=%u class=%s contents=%d sublayers=%llu",
+             scope, windowIndex, viewIndex, depth, layerClass,
+             contents ? 1 : 0, count);
+    if (gH884ObserveOnly) {
+        for (unsigned long long index = 0; index < count && index < 8; ++index) {
+            snapshot_layer_tree(scope, windowIndex, viewIndex,
+                                collection_object_at(sublayers, index),
+                                depth + 1, budget);
+        }
+        return;
+    }
     if (strstr(layerClass, "LayerHost")) {
         unsigned long long contextId = 0;
         const bool hasContextId = read_integer(layer, "contextId", &contextId);
@@ -2304,6 +2332,198 @@ static const char *window_kind_for_layer(id layer)
     return "-";
 }
 
+static bool h884_read_number(id object, const char *name, double *value)
+{
+    const char *encoding = instance_encoding(object, name);
+    if (!encoding || !value || (encoding[0] != 'f' && encoding[0] != 'd'))
+        return false;
+    @try {
+        if (encoding[0] == 'f') {
+            *value = ((float (*)(id, SEL)) objc_msgSend)(
+                object, sel_getUid(name));
+        } else {
+            *value = ((double (*)(id, SEL)) objc_msgSend)(
+                object, sel_getUid(name));
+        }
+        return true;
+    } @catch (id ignored) {
+        return false;
+    }
+}
+
+static bool h884_read_rect(id object, const char *name, CGRect *value)
+{
+    const char *encoding = instance_encoding(object, name);
+    if (!encoding || encoding[0] != '{' || !strstr(encoding, "CGRect") ||
+        !value)
+        return false;
+    @try {
+        *value = ((CGRect (*)(id, SEL)) objc_msgSend)(
+            object, sel_getUid(name));
+        return true;
+    } @catch (id ignored) {
+        return false;
+    }
+}
+
+static unsigned long long h884_object_length(id object)
+{
+    if (!object || ![object respondsToSelector:@selector(length)]) return 0;
+    @try {
+        return ((unsigned long long (*)(id, SEL)) objc_msgSend)(
+            object, @selector(length));
+    } @catch (id ignored) {
+        return 0;
+    }
+}
+
+static uint32_t h884_color_value(id object)
+{
+    if (!object) return 0;
+    CGColorRef color = NULL;
+    @try {
+        if ([object respondsToSelector:@selector(CGColor)]) {
+            color = ((CGColorRef (*)(id, SEL)) objc_msgSend)(
+                object, @selector(CGColor));
+        }
+    } @catch (id ignored) {
+        color = NULL;
+    }
+    if (!color) return 0;
+    const size_t count = CGColorGetNumberOfComponents(color);
+    const CGFloat *components = CGColorGetComponents(color);
+    if (!components || count < 2) return 0;
+    const unsigned red = (unsigned) (components[0] * 255.0 + 0.5);
+    const unsigned green = (unsigned) (components[count > 2 ? 1 : 0] * 255.0 + 0.5);
+    const unsigned blue = (unsigned) (components[count > 2 ? 2 : 0] * 255.0 + 0.5);
+    const unsigned alpha = (unsigned) (components[count - 1] * 255.0 + 0.5);
+    return ((red & 0xffU) << 24) | ((green & 0xffU) << 16) |
+           ((blue & 0xffU) << 8) | (alpha & 0xffU);
+}
+
+static bool h884_text_class(const char *name)
+{
+    if (!name) return false;
+    return strstr(name, "Label") || strstr(name, "Text") ||
+           strstr(name, "String") || strstr(name, "Clock") ||
+           strstr(name, "Date") || strstr(name, "StatusBar");
+}
+
+static bool h884_claim_object(uintptr_t address)
+{
+    static uintptr_t seen[12];
+    static unsigned count;
+    if (!address || count >= sizeof seen / sizeof seen[0]) return false;
+    for (unsigned index = 0; index < count; ++index)
+        if (seen[index] == address) return false;
+    seen[count++] = address;
+    __atomic_store_n(&gH884RecordedObjects, count, __ATOMIC_RELEASE);
+    return true;
+}
+
+static bool h884_layer_context(id layer, unsigned long long *context_id)
+{
+    id current = layer;
+    for (unsigned depth = 0; current && depth < 16; ++depth) {
+        const char *name = class_name_or_nil(current);
+        if (strstr(name, "LayerHost") && context_id &&
+            read_integer(current, "contextId", context_id)) {
+            h848_stage_mark(kH884ContextBound);
+            return true;
+        }
+        current = read_object(current, "superlayer");
+    }
+    return false;
+}
+
+static void h884_record_text_object(const char *scope, unsigned window_index,
+                                    unsigned view_index, unsigned depth,
+                                    id object, const char *role)
+{
+    if (!object || !role) return;
+    const char *object_class = class_name_or_nil(object);
+    const bool view_role = !strcmp(role, "view");
+    id layer = view_role ? read_object(object, "layer") : object;
+    id text = read_object(object, "text");
+    id attributed = read_object(object, "attributedText");
+    id string = read_object(object, "string");
+    const unsigned long long text_length = h884_object_length(text);
+    const unsigned long long attributed_length = h884_object_length(attributed);
+    const unsigned long long string_length = h884_object_length(string);
+    if (!h884_text_class(object_class) && !h884_text_class(class_name_or_nil(layer)) &&
+        !text_length && !attributed_length && !string_length)
+        return;
+
+    h848_stage_mark(kH884TextCandidate);
+    const uintptr_t address = (uintptr_t) object;
+    if (!h884_claim_object(address)) return;
+    h848_stage_mark(kH884TextStateLogged);
+
+    unsigned long long hidden = 0;
+    unsigned long long layer_hidden = 0;
+    double alpha = 1.0;
+    double opacity = 1.0;
+    const bool has_hidden = read_integer(object, view_role ? "isHidden" : "hidden", &hidden);
+    const bool has_alpha = read_number(object, "alpha", &alpha);
+    const bool has_layer_hidden = read_integer(layer, "hidden", &layer_hidden);
+    const bool has_opacity = read_number(layer, "opacity", &opacity);
+    CGRect bounds = CGRectZero;
+    const bool has_bounds = h884_read_rect(object, view_role ? "bounds" : "frame", &bounds);
+    id contents = read_object(layer, "contents");
+    id delegate = read_object(layer, "delegate");
+    id window = view_role ? read_object(object, "window") : read_object(delegate, "window");
+    unsigned long long context_id = 0;
+    const bool has_context = h884_layer_context(layer, &context_id);
+    const uint32_t color = h884_color_value(
+        view_role ? read_object(object, "textColor") : read_object(layer, "foregroundColor"));
+    unsigned long long tid = 0;
+    (void) pthread_threadid_np(NULL, &tid);
+
+    const char *kind = window_kind_for_layer(layer);
+    line_reserved("event=h884_text_object pid=%d tid=%llu role=%s scope=%.20s win=%u view=%u depth=%u obj=%p class=%.32s",
+                  getpid(), tid, role, scope, window_index, view_index, depth,
+                  (__bridge void *) object, object_class);
+    line_reserved("event=h884_text_state obj=%p window=%p windowClass=%.24s kind=%s hidden=%llu hasHidden=%d alpha=%.3f layerClass=%.28s layerHidden=%llu hasLayerHidden=%d opacity=%.3f contents=%d context=%d contextId=0x%llx bounds=%d,%.0f,%.0f,%.0f,%.0f text=%llu attr=%llu str=%llu color=%08x",
+                  (__bridge void *) object, (__bridge void *) window,
+                  class_name_or_nil(window), kind, hidden, has_hidden ? 1 : 0,
+                  has_alpha ? alpha : -1.0, class_name_or_nil(layer),
+                  layer_hidden, has_layer_hidden ? 1 : 0,
+                  has_opacity ? opacity : -1.0, contents ? 1 : 0,
+                  has_context ? 1 : 0, context_id, has_bounds ? 1 : 0,
+                  has_bounds ? bounds.origin.x : 0.0,
+                  has_bounds ? bounds.origin.y : 0.0,
+                  has_bounds ? bounds.size.width : 0.0,
+                  has_bounds ? bounds.size.height : 0.0,
+                  text_length, attributed_length, string_length, color);
+    const bool hidden_state = (has_hidden && hidden) ||
+        (has_layer_hidden && layer_hidden);
+    const bool transparent = (has_alpha && alpha <= 0.0) ||
+        (has_opacity && opacity <= 0.0);
+    if (!hidden_state && !transparent &&
+        (text_length || attributed_length || string_length))
+        h848_stage_mark(kH884TextVisible);
+}
+
+static void h884_record_layer_commit(const char *event, const char *kind, id layer)
+{
+    if (!layer) return;
+    h848_stage_mark(kH884LayerCommit);
+    const unsigned slot = __atomic_fetch_add(
+        &gH884LoggedCommits, 1, __ATOMIC_ACQ_REL);
+    if (slot >= 8) return;
+    id contents = read_object(layer, "contents");
+    unsigned long long committed = 0;
+    const bool has_committed = read_integer(
+        layer, "hasBeenCommitted", &committed);
+    unsigned long long context_id = 0;
+    const bool has_context = h884_layer_context(layer, &context_id);
+    line_reserved("event=h884_layer_commit kind=%s trigger=%s layer=%p class=%.32s contents=%d contentsClass=%.24s committed=%llu hasCommitted=%d context=%d contextId=0x%llx",
+                  kind, event, (__bridge void *) layer, class_name_or_nil(layer),
+                  contents ? 1 : 0, class_name_or_nil(contents),
+                  committed, has_committed ? 1 : 0,
+                  has_context ? 1 : 0, context_id);
+}
+
 static unsigned window_kind_index(const char *kind)
 {
     if (!strcmp(kind, "root")) return 0;
@@ -2352,6 +2572,14 @@ static IMP gWindowSendEventOriginal;
 static void trace_layer_host_context_id(id self, SEL selector, uint32_t contextId)
 {
     ((void (*)(id, SEL, uint32_t)) gLayerHostSetContextId)(self, selector, contextId);
+    h848_stage_mark(kH884ContextBound);
+    const unsigned contextSlot = __atomic_fetch_add(
+        &gH884LoggedContexts, 1, __ATOMIC_ACQ_REL);
+    if (contextSlot < 8) {
+        line_reserved("event=h884_context_bind layer=%p host=0x%x thread=%llu",
+                      (__bridge void *) self, (unsigned) contextId,
+                      (unsigned long long) pthread_mach_thread_np(pthread_self()));
+    }
     if (gHostContextEventCount >= 16 || !remember_context_event(contextId)) return;
     ++gHostContextEventCount;
     id context = read_object(self, "context");
@@ -2729,6 +2957,7 @@ static id trace_context_remote_with_options(id self, SEL selector, id options)
 static void trace_layer_set_contents(id self, SEL selector, id contents)
 {
     ((void (*)(id, SEL, id)) gLayerSetContents)(self, selector, contents);
+    h884_record_text_object("set_contents", ~0U, ~0U, 0U, self, "layer");
     const char *kind = window_kind_for_layer(self);
     if (!strcmp(kind, "-")) return;
     if (gDidFinishReturned) {
@@ -2753,6 +2982,7 @@ static void trace_layer_did_commit(id self, SEL selector, id layer)
 {
     ((void (*)(id, SEL, id)) gLayerDidCommit)(self, selector, layer);
     const char *kind = window_kind_for_layer(self);
+    h884_record_layer_commit("did_commit", kind, self);
     const unsigned kindIndex = window_kind_index(kind);
     const bool target = kindIndex < 2;
     if (gDidFinishReturned) {
@@ -2778,6 +3008,14 @@ static void trace_layer_did_commit(id self, SEL selector, id layer)
 static void trace_transaction_flush_public(id self, SEL selector)
 {
     ++gTxFlushCount;
+    h848_stage_mark(kH884TxFlush);
+    const unsigned flushSlot = __atomic_fetch_add(
+        &gH884LoggedFlushes, 1, __ATOMIC_ACQ_REL);
+    if (flushSlot < 4) {
+        line_reserved("event=h884_tx_flush trigger=public thread=%llu count=%u",
+                      (unsigned long long) pthread_mach_thread_np(pthread_self()),
+                      (unsigned) flushSlot + 1);
+    }
     ((void (*)(id, SEL)) gTransactionFlushPublicOriginal)(self, selector);
 }
 
@@ -2791,6 +3029,14 @@ static void trace_transaction_commit_public(id self, SEL selector)
 static void trace_transaction_flush(id self, SEL selector)
 {
     ((void (*)(id, SEL)) gTransactionFlushAsRunLoopObserver)(self, selector);
+    h848_stage_mark(kH884TxFlush);
+    const unsigned flushSlot = __atomic_fetch_add(
+        &gH884LoggedFlushes, 1, __ATOMIC_ACQ_REL);
+    if (flushSlot < 4) {
+        line_reserved("event=h884_tx_flush trigger=runloop thread=%llu count=%u",
+                      (unsigned long long) pthread_mach_thread_np(pthread_self()),
+                      (unsigned) flushSlot + 1);
+    }
     if (gDidFinishReturned) {
         if (gPostDidFinishTransactionEventCount >= 16) return;
         ++gPostDidFinishTransactionEventCount;
@@ -2995,6 +3241,11 @@ static void schedule_application_scene_probe(unsigned tick)
                 char phase[24];
                 snprintf(phase, sizeof phase, "h541_tick_%u", tick);
                 log_application_scene_state(phase);
+            }
+            if (tick == 0 || tick == 5 || tick == 10 || tick == 20) {
+                char phase[24];
+                snprintf(phase, sizeof phase, "h884_tick_%u", tick);
+                h884_text_snapshot(phase);
             }
             if (tick == 35 || tick == 40) h883_text_probe();
             if (tick < 40) schedule_application_scene_probe(tick + 1);
@@ -3395,9 +3646,11 @@ static void snapshot_view_tree(const char *scope, unsigned windowIndex,
     id layer = read_object(view, "layer");
     id subviews = normalized_collection(read_object(view, "subviews"));
     unsigned long long count = collection_count(subviews);
-    line("hierarchy=view scope=%s/%u view=%u depth=%u class=%s hidden=%llu hasHidden=%d layer=%d class=%s subviews=%llu",
-         scope, windowIndex, currentView, depth, class_name_or_nil(view),
-         hidden, hasHidden, layer ? 1 : 0, class_name_or_nil(layer), count);
+    h884_record_text_object(scope, windowIndex, currentView, depth, view, "view");
+    if (!gH884ObserveOnly)
+        line("hierarchy=view scope=%s/%u view=%u depth=%u class=%s hidden=%llu hasHidden=%d layer=%d class=%s subviews=%llu",
+             scope, windowIndex, currentView, depth, class_name_or_nil(view),
+             hidden, hasHidden, layer ? 1 : 0, class_name_or_nil(layer), count);
     snapshot_layer_tree(scope, windowIndex, currentView, layer, depth, layerBudget);
     for (unsigned long long index = 0; index < count && index < 8; ++index) {
         snapshot_view_tree(scope, windowIndex, viewIndex,
@@ -3415,9 +3668,10 @@ static void snapshot_window_views(const char *scope, unsigned windowIndex,
     id rootView = read_object(rootViewController, "view");
     id windowSubviews = normalized_collection(read_object(window, "subviews"));
     unsigned long long subviewCount = collection_count(windowSubviews);
-    line("hierarchy=window scope=%s/%u rootVCView=%d class=%s subviews=%llu remainingView=%u remainingLayer=%u",
-         scope, windowIndex, rootView ? 1 : 0, class_name_or_nil(rootView),
-         subviewCount, gViewBudget, gLayerBudget);
+    if (!gH884ObserveOnly)
+        line("hierarchy=window scope=%s/%u rootVCView=%d class=%s subviews=%llu remainingView=%u remainingLayer=%u",
+             scope, windowIndex, rootView ? 1 : 0, class_name_or_nil(rootView),
+             subviewCount, gViewBudget, gLayerBudget);
 
     if (rootView) {
         snapshot_view_tree(scope, windowIndex, &viewIndex, rootView, 0,
@@ -3445,12 +3699,14 @@ static void snapshot_window(const char *scope, unsigned index, id window,
     id layer = read_object(window, "layer");
     id rootViewController = read_object(window, "rootViewController");
     id windowScene = read_object(window, "windowScene");
-    line("window=%s/%u class=%s hidden=%llu hasHidden=%d level=%llu hasLevel=%d",
-         scope, index, class_name_or_nil(window), hidden, hasHidden, level, hasLevel);
-    line("window=%s/%u layer=%d class=%s rootVC=%d class=%s windowScene=%d",
-         scope, index, layer ? 1 : 0, class_name_or_nil(layer),
-         rootViewController ? 1 : 0, class_name_or_nil(rootViewController),
-         windowScene ? 1 : 0);
+    if (!gH884ObserveOnly) {
+        line("window=%s/%u class=%s hidden=%llu hasHidden=%d level=%llu hasLevel=%d",
+             scope, index, class_name_or_nil(window), hidden, hasHidden, level, hasLevel);
+        line("window=%s/%u layer=%d class=%s rootVC=%d class=%s windowScene=%d",
+             scope, index, layer ? 1 : 0, class_name_or_nil(layer),
+             rootViewController ? 1 : 0, class_name_or_nil(rootViewController),
+             windowScene ? 1 : 0);
+    }
     if (windowScene) {
         unsigned long long activation = 0;
         unsigned long long orientation = 0;
@@ -3458,11 +3714,12 @@ static void snapshot_window(const char *scope, unsigned index, id window,
             windowScene, "activationState", &activation);
         const bool hasOrientation = read_integer(
             windowScene, "interfaceOrientation", &orientation);
-        line("window=%s/%u sceneClass=%s activationState=%llu hasActivation=%d interfaceOrientation=%llu hasOrientation=%d",
-             scope, index, class_name_or_nil(windowScene), activation,
-             hasActivation ? 1 : 0, orientation, hasOrientation ? 1 : 0);
+        if (!gH884ObserveOnly)
+            line("window=%s/%u sceneClass=%s activationState=%llu hasActivation=%d interfaceOrientation=%llu hasOrientation=%d",
+                 scope, index, class_name_or_nil(windowScene), activation,
+                 hasActivation ? 1 : 0, orientation, hasOrientation ? 1 : 0);
     }
-    if (layer) log_object_field("window", index, layer, "contents");
+    if (layer && !gH884ObserveOnly) log_object_field("window", index, layer, "contents");
     if (sample == 4 || sample == 5 || sample == 6)
         snapshot_window_views(scope, index, window, rootViewController);
 }
@@ -3472,19 +3729,55 @@ static void snapshot_windows(const char *scope, id owner, unsigned sample)
     id windows = normalized_collection(read_object(owner, "windows"));
     if (!windows) windows = normalized_collection(read_object(owner, "_windows"));
     if (!windows) {
-        line("windows=%s present=0", scope);
+        if (!gH884ObserveOnly) line("windows=%s present=0", scope);
         return;
     }
     unsigned long long count = 0;
     if ([windows respondsToSelector:@selector(count)])
         count = ((unsigned long long (*)(id, SEL)) objc_msgSend)(windows, @selector(count));
-    line("windows=%s present=1 class=%s count=%llu",
-         scope, class_name_or_nil(windows), count);
+    if (!gH884ObserveOnly)
+        line("windows=%s present=1 class=%s count=%llu",
+             scope, class_name_or_nil(windows), count);
     for (unsigned long long index = 0; index < count && index < 8; ++index) {
         id window = ((id (*)(id, SEL, unsigned long long)) objc_msgSend)(
             windows, @selector(objectAtIndex:), index);
         if (window) snapshot_window(scope, (unsigned) index, window, sample);
     }
+}
+
+static void h884_text_snapshot(const char *phase)
+{
+    if (!gDidFinishReturned) return;
+    const unsigned pass = __atomic_fetch_add(
+        &gH884SnapshotPasses, 1, __ATOMIC_ACQ_REL);
+    if (pass >= 4) return;
+    h848_stage_mark(kH884TextSnapshot);
+
+    id application = gObservedApplication;
+    if (!application) {
+        Class applicationClass = objc_getClass("UIApplication");
+        if (applicationClass && [(id) applicationClass respondsToSelector:@selector(sharedApplication)]) {
+            application = ((id (*)(id, SEL)) objc_msgSend)(
+                (id) applicationClass, @selector(sharedApplication));
+        }
+    }
+
+    const unsigned before = __atomic_load_n(
+        &gH884RecordedObjects, __ATOMIC_ACQUIRE);
+    const bool previous = gH884ObserveOnly;
+    gH884ObserveOnly = true;
+    gViewBudget = 64;
+    gLayerBudget = 256;
+    gHostContextCount = 0;
+    snapshot_windows(phase, application, 4);
+    gH884ObserveOnly = previous;
+    const unsigned after = __atomic_load_n(
+        &gH884RecordedObjects, __ATOMIC_ACQUIRE);
+
+    line_reserved("event=H884_TEXT_SNAPSHOT pass=%u phase=%.23s app=%d records=%u stage=0x%08x",
+                  pass, phase ? phase : "-", application ? 1 : 0,
+                  after - before,
+                  __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE));
 }
 
 static void h557_capture_post_run_state(const char *phase)

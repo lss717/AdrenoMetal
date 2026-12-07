@@ -19,8 +19,6 @@
 
 namespace {
 
-[[maybe_unused]] constexpr const char kBuild[] = "H877_BBSVC";
-[[maybe_unused]] constexpr const char kConsolePolicy[] = "sandboxed-no-console";
 constexpr const char kService[] = "com.apple.backboard.display.services";
 constexpr uint32_t kTargetMessageId = 0x5b9173;
 constexpr uint32_t kRingCapacity = 32;
@@ -63,7 +61,6 @@ static volatile uint32_t gNextEvent;
 static volatile uint32_t gDroppedEvents;
 static volatile uint32_t gRegisteredServicePort;
 static volatile uint32_t gH877Mask;
-static volatile const char *gBinaryMarkers[2];
 static void (*gH877NoteOriginal)(void *);
 
 static uint64_t now_ns(void)
@@ -249,8 +246,6 @@ static const DyldInterpose gH859Interpose[] = {
 
 __attribute__((constructor(101), used)) static void h859_backboardd_observer_load(void)
 {
-    gBinaryMarkers[0] = kBuild;
-    gBinaryMarkers[1] = kConsolePolicy;
     __atomic_fetch_or(&gH877Mask, kH877Loaded, __ATOMIC_RELEASE);
     void *original = dlsym(RTLD_NEXT, "__BKHIDNoteUserEventOccurredOnDisplay");
     __atomic_store_n(&gH877NoteOriginal,

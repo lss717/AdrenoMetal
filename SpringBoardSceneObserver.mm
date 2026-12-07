@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <IOKit/IOKitLib.h>
@@ -180,6 +181,8 @@ enum : uint32_t {
 
 static volatile uint32_t gH848StageMask;
 static volatile uint32_t gH877UIEventMask;
+static volatile uint32_t gH883TextTrace;
+static volatile uint32_t gH883ProbeRuns;
 // H858: low two bits are 0/not-started, 1/entered, 2/returned; upper bits are
 // the enum step. The existing H848 stage bitmap remains unchanged.
 static volatile uint32_t gH858ConstructorTrace;
@@ -221,6 +224,59 @@ static void h858_constructor_trace(uint32_t step, uint32_t state)
                      __ATOMIC_RELEASE);
 }
 
+/* H883: one bounded CoreText probe. The high byte records completed API and
+ * observable layer milestones; the low byte carries the generated glyph count. */
+static void h883_text_probe(void)
+{
+    const uint32_t attempt = __atomic_add_fetch(
+        &gH883ProbeRuns, 1, __ATOMIC_RELAXED);
+    if (attempt > 4) return;
+
+    uint32_t flags = 1; /* probe attempted */
+    CFIndex glyphCount = 0;
+    @autoreleasepool {
+        CTFontRef font = CTFontCreateWithName(CFSTR("Helvetica"), 17.0, NULL);
+        if (font) {
+            flags |= 2; /* font object created */
+            CFStringRef fontName = CTFontCopyPostScriptName(font);
+            if (fontName && CFStringGetLength(fontName) > 0) flags |= 4;
+            if (fontName) CFRelease(fontName);
+
+            CFStringRef string = CFStringCreateWithCString(
+                kCFAllocatorDefault, "12:34", kCFStringEncodingUTF8);
+            const void *keys[] = { kCTFontAttributeName };
+            const void *values[] = { font };
+            CFDictionaryRef attributes = CFDictionaryCreate(
+                kCFAllocatorDefault, keys, values, 1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks);
+            if (string && attributes) {
+                CFAttributedStringRef attributed = CFAttributedStringCreate(
+                    kCFAllocatorDefault, string, attributes);
+                if (attributed) {
+                    CTLineRef line = CTLineCreateWithAttributedString(attributed);
+                    if (line) {
+                        flags |= 8; /* line object created */
+                        glyphCount = CTLineGetGlyphCount(line);
+                        if (glyphCount > 0) flags |= 16;
+                        CFRelease(line);
+                    }
+                    CFRelease(attributed);
+                }
+            }
+            if (attributes) CFRelease(attributes);
+            if (string) CFRelease(string);
+            CFRelease(font);
+        }
+    }
+    if (gDidFinishReturned) flags |= 32;
+    if (gWindowContentsEventCount || gPostDidFinishContentsEventCount) flags |= 64;
+    if (gLayerCommitEventCount || gPostDidFinishCommitEventCount) flags |= 128;
+    const uint32_t glyphByte = glyphCount > 255 ? 255U : (uint32_t)glyphCount;
+    const uint32_t trace = ((flags & 0xffU) << 8) | glyphByte;
+    __atomic_store_n(&gH883TextTrace, trace, __ATOMIC_RELEASE);
+}
+
 static unsigned h848_shell_activate_depth(void)
 {
     if (!gH848ShellActivateKeyReady) return 0;
@@ -237,15 +293,18 @@ static bool h848_set_shell_activate_depth(unsigned depth)
 static void *h848_stage_worker(void *context __unused)
 {
     char thread_name[32];
-    static_assert(sizeof(thread_name) >= 20,
+    static_assert(sizeof(thread_name) >= 32,
                   "H858 thread name must hold the stage bitmap and constructor state");
     for (;;) {
         const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
         const uint32_t constructor_trace =
             __atomic_load_n(&gH858ConstructorTrace, __ATOMIC_ACQUIRE);
-        snprintf(thread_name, sizeof thread_name, "H848S-%08x-C%02u%u-U%04x",
+        const uint32_t text_trace =
+            __atomic_load_n(&gH883TextTrace, __ATOMIC_ACQUIRE);
+        snprintf(thread_name, sizeof thread_name, "H848S-%08x-C%02u%u-U%04x-T%04x",
                  stage, constructor_trace >> 2, constructor_trace & 3U,
-                 __atomic_load_n(&gH877UIEventMask, __ATOMIC_ACQUIRE));
+                 __atomic_load_n(&gH877UIEventMask, __ATOMIC_ACQUIRE),
+                 text_trace & 0xffffU);
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -2679,6 +2738,10 @@ static void trace_layer_set_contents(id self, SEL selector, id contents)
         if (gWindowContentsEventCount >= 12) return;
         ++gWindowContentsEventCount;
     }
+    if ((gDidFinishReturned && gPostDidFinishContentsEventCount == 1) ||
+        (!gDidFinishReturned && gWindowContentsEventCount == 1)) {
+        h883_text_probe();
+    }
     id resolved = read_object(self, "contents");
     line("event=ca_layer_set_contents window=%s pid=%d layer=%p class=%s input=%.24s contents=%d resolved=%.24s",
          kind, getpid(), (__bridge void *) self, class_name_or_nil(self),
@@ -2933,7 +2996,8 @@ static void schedule_application_scene_probe(unsigned tick)
                 snprintf(phase, sizeof phase, "h541_tick_%u", tick);
                 log_application_scene_state(phase);
             }
-            if (tick < 20) schedule_application_scene_probe(tick + 1);
+            if (tick == 35 || tick == 40) h883_text_probe();
+            if (tick < 40) schedule_application_scene_probe(tick + 1);
         });
 }
 

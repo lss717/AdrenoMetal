@@ -6,12 +6,10 @@
 // The intercepted threads only append fixed-size records and wake a reporter;
 // console I/O is intentionally kept off the registration and dispatch paths.
 
-#include <fcntl.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/message.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -22,6 +20,7 @@
 namespace {
 
 constexpr const char kBuild[] = "H877_BBSVC";
+constexpr const char kConsolePolicy[] = "sandboxed-no-console";
 constexpr const char kService[] = "com.apple.backboard.display.services";
 constexpr uint32_t kTargetMessageId = 0x5b9173;
 constexpr uint32_t kRingCapacity = 32;
@@ -40,6 +39,7 @@ enum EventKind : uint32_t {
 constexpr uint32_t kH877Loaded = 1u << 0;
 constexpr uint32_t kH877NoteHookResolved = 1u << 1;
 constexpr uint32_t kH877NoteCalled = 1u << 2;
+constexpr uint32_t kH877ReporterFailed = 1u << 3;
 
 struct Event {
     volatile uint32_t published;
@@ -61,10 +61,7 @@ struct Event {
 static Event gEvents[kRingCapacity];
 static volatile uint32_t gNextEvent;
 static volatile uint32_t gDroppedEvents;
-static volatile uint32_t gOutputFailures;
 static volatile uint32_t gRegisteredServicePort;
-static volatile int gWakeRead = -1;
-static volatile int gWakeWrite = -1;
 static volatile uint32_t gH877Mask;
 static void (*gH877NoteOriginal)(void *);
 
@@ -99,31 +96,6 @@ static void copy_text(char *output, size_t size, const char *input)
     output[index] = 0;
 }
 
-static void wake_reporter(void)
-{
-    const int fd = __atomic_load_n(&gWakeWrite, __ATOMIC_ACQUIRE);
-    if (fd < 0) return;
-    const char byte = 'H';
-    (void)write(fd, &byte, 1);
-}
-
-static void report_setup_failure(const char *reason)
-{
-    char line[160];
-    const int length = snprintf(line, sizeof line,
-                                "%s: event=reporter_unavailable pid=%d reason=%s\n",
-                                kBuild, getpid(), reason);
-    if (length <= 0) return;
-    int output = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
-    if (output >= 0) {
-        (void)write(output, line, (size_t)length < sizeof line
-                    ? (size_t)length : sizeof line - 1);
-        close(output);
-    }
-    (void)write(STDERR_FILENO, line, (size_t)length < sizeof line
-                ? (size_t)length : sizeof line - 1);
-}
-
 static void record_event(uint32_t kind, const char *service, uint64_t start_ns,
                          uint64_t port,
                          uint32_t message_id, uint32_t message_bits,
@@ -152,79 +124,16 @@ static void record_event(uint32_t kind, const char *service, uint64_t start_ns,
     event->result = result;
     copy_text(event->service, sizeof event->service, service);
     __atomic_store_n(&event->published, sequence + 1, __ATOMIC_RELEASE);
-    wake_reporter();
-}
-
-static const char *event_name(uint32_t kind)
-{
-    switch (kind) {
-    case kEventLoad: return "load";
-    case kEventRegisterEnter: return "register_enter";
-    case kEventRegisterReturn: return "register_return";
-    case kEventConnectEnter: return "connect_enter";
-    case kEventConnectReturn: return "connect_return";
-    case kEventDemuxEnter: return "demux_enter";
-    case kEventDemuxReturn: return "demux_return";
-    case kEventUserEvent: return "user_event";
-    default: return "unknown";
-    }
-}
-
-static void drain_events(int output)
-{
-    static uint32_t consumed;
-    const uint32_t written = __atomic_load_n(&gNextEvent, __ATOMIC_ACQUIRE);
-    const uint32_t limit = written < kRingCapacity ? written : kRingCapacity;
-    while (consumed < limit) {
-        const Event *event = &gEvents[consumed];
-        if (__atomic_load_n(&event->published, __ATOMIC_ACQUIRE) != consumed + 1) break;
-        char line[320];
-        const int length = snprintf(
-            line, sizeof line,
-            "%s: event=%s seq=%u pid=%d tid=%u t_ns=%llu dt_ns=%llu "
-            "port=0x%llx id=0x%x bits=0x%x size=%u match=%u result=%d "
-            "service=%s dropped=%u output_fail=%u\n",
-            kBuild, event_name(event->kind), event->sequence, event->pid,
-            event->tid_lo, (unsigned long long)event->time_ns,
-            (unsigned long long)event->elapsed_ns,
-            (unsigned long long)event->port,
-            event->message_id, event->message_bits, event->message_size,
-            event->service_port_match, event->result,
-            event->service[0] ? event->service : "-",
-            __atomic_load_n(&gDroppedEvents, __ATOMIC_RELAXED),
-            __atomic_load_n(&gOutputFailures, __ATOMIC_RELAXED));
-        if (length > 0 && output >= 0) {
-            struct pollfd ready;
-            ready.fd = output;
-            ready.events = POLLOUT;
-            ready.revents = 0;
-            if (poll(&ready, 1, 20) > 0 && (ready.revents & POLLOUT)) {
-                const size_t bytes = (size_t)length < sizeof line
-                    ? (size_t)length : sizeof line - 1;
-                if (write(output, line, bytes) != (ssize_t)bytes)
-                    __atomic_fetch_add(&gOutputFailures, 1, __ATOMIC_RELAXED);
-            } else {
-                __atomic_fetch_add(&gOutputFailures, 1, __ATOMIC_RELAXED);
-            }
-        }
-        ++consumed;
-    }
 }
 
 static void *reporter_thread(void *)
 {
     char stage_name[32];
-    int output = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
-    if (output < 0) output = STDERR_FILENO;
     for (;;) {
         snprintf(stage_name, sizeof stage_name, "H877BK-%08x",
                  __atomic_load_n(&gH877Mask, __ATOMIC_ACQUIRE));
         (void)pthread_setname_np(stage_name);
-        drain_events(output);
-        char wake[32];
-        const int read_fd = __atomic_load_n(&gWakeRead, __ATOMIC_ACQUIRE);
-        if (read_fd < 0) break;
-        (void)read(read_fd, wake, sizeof wake);
+        sleep(1);
     }
     return nullptr;
 }
@@ -339,7 +248,6 @@ static const DyldInterpose gH859Interpose[] = {
 
 __attribute__((constructor(101), used)) static void h859_backboardd_observer_load(void)
 {
-    report_setup_failure("constructor_enter");
     __atomic_fetch_or(&gH877Mask, kH877Loaded, __ATOMIC_RELEASE);
     void *original = dlsym(RTLD_NEXT, "__BKHIDNoteUserEventOccurredOnDisplay");
     __atomic_store_n(&gH877NoteOriginal,
@@ -349,33 +257,16 @@ __attribute__((constructor(101), used)) static void h859_backboardd_observer_loa
         __atomic_fetch_or(&gH877Mask, kH877NoteHookResolved, __ATOMIC_RELEASE);
     }
 
-    int wake[2] = {-1, -1};
-    if (pipe(wake) == 0) {
-        const int flags = fcntl(wake[1], F_GETFL, 0);
-        if (flags >= 0 && fcntl(wake[1], F_SETFL, flags | O_NONBLOCK) == 0) {
-            __atomic_store_n(&gWakeRead, wake[0], __ATOMIC_RELEASE);
-            __atomic_store_n(&gWakeWrite, wake[1], __ATOMIC_RELEASE);
-        } else {
-            close(wake[0]);
-            close(wake[1]);
-            wake[0] = wake[1] = -1;
-            report_setup_failure("pipe_nonblocking");
-        }
-    } else {
-        report_setup_failure("pipe_create");
-    }
-
     pthread_t thread;
-    if (__atomic_load_n(&gWakeRead, __ATOMIC_ACQUIRE) >= 0) {
-        if (pthread_create(&thread, nullptr, reporter_thread, nullptr) == 0) {
-            (void)pthread_detach(thread);
-        } else {
-            report_setup_failure("reporter_thread");
-            close(wake[0]);
-            close(wake[1]);
-            __atomic_store_n(&gWakeRead, -1, __ATOMIC_RELEASE);
-            __atomic_store_n(&gWakeWrite, -1, __ATOMIC_RELEASE);
-        }
+    if (pthread_create(&thread, nullptr, reporter_thread, nullptr) == 0) {
+        (void)pthread_detach(thread);
+    } else {
+        const uint32_t mask = __atomic_fetch_or(
+            &gH877Mask, kH877ReporterFailed, __ATOMIC_RELEASE);
+        char failure_name[32];
+        snprintf(failure_name, sizeof failure_name, "H877BK-%08x",
+                 mask | kH877ReporterFailed);
+        (void)pthread_setname_np(failure_name);
     }
     record_event(kEventLoad, "-", 0, 0, 0, 0, 0, 0, 0);
 }

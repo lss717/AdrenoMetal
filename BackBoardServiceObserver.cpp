@@ -19,8 +19,8 @@
 
 namespace {
 
-constexpr const char kBuild[] = "H877_BBSVC";
-constexpr const char kConsolePolicy[] = "sandboxed-no-console";
+[[maybe_unused]] constexpr const char kBuild[] = "H877_BBSVC";
+[[maybe_unused]] constexpr const char kConsolePolicy[] = "sandboxed-no-console";
 constexpr const char kService[] = "com.apple.backboard.display.services";
 constexpr uint32_t kTargetMessageId = 0x5b9173;
 constexpr uint32_t kRingCapacity = 32;

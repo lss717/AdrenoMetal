@@ -158,6 +158,13 @@ enum : uint32_t {
     kH884LayerCommit = 1u << 22,
     kH884TxFlush = 1u << 23,
     kH884ContextBound = 1u << 24,
+    kH885TextNonEmpty = 1u << 25,
+    kH885TextHidden = 1u << 26,
+    kH885TextTransparent = 1u << 27,
+    kH885TextPositiveBounds = 1u << 28,
+    kH885TextWindowPresent = 1u << 29,
+    kH885TextContextPresent = 1u << 30,
+    kH885TextContentsPresent = 1u << 31,
 };
 
 enum : uint32_t {
@@ -2499,8 +2506,19 @@ static void h884_record_text_object(const char *scope, unsigned window_index,
         (has_layer_hidden && layer_hidden);
     const bool transparent = (has_alpha && alpha <= 0.0) ||
         (has_opacity && opacity <= 0.0);
+    const bool nonempty = text_length || attributed_length || string_length;
+    if (nonempty) {
+        h848_stage_mark(kH885TextNonEmpty);
+        if (hidden_state) h848_stage_mark(kH885TextHidden);
+        if (transparent) h848_stage_mark(kH885TextTransparent);
+        if (has_bounds && bounds.size.width > 0.0 && bounds.size.height > 0.0)
+            h848_stage_mark(kH885TextPositiveBounds);
+        if (window) h848_stage_mark(kH885TextWindowPresent);
+        if (has_context) h848_stage_mark(kH885TextContextPresent);
+        if (contents) h848_stage_mark(kH885TextContentsPresent);
+    }
     if (!hidden_state && !transparent &&
-        (text_length || attributed_length || string_length))
+        nonempty)
         h848_stage_mark(kH884TextVisible);
 }
 
@@ -3774,7 +3792,7 @@ static void h884_text_snapshot(const char *phase)
     const unsigned after = __atomic_load_n(
         &gH884RecordedObjects, __ATOMIC_ACQUIRE);
 
-    line_reserved("event=H884_TEXT_SNAPSHOT pass=%u phase=%.23s app=%d records=%u stage=0x%08x",
+    line_reserved("event=H884_TEXT_SNAPSHOT event=H885_TEXT_SUBSTATE pass=%u phase=%.23s app=%d records=%u stage=0x%08x",
                   pass, phase ? phase : "-", application ? 1 : 0,
                   after - before,
                   __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE));

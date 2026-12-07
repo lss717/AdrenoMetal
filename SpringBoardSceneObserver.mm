@@ -2464,9 +2464,9 @@ static void h884_record_text_object(const char *scope, unsigned window_index,
     double alpha = 1.0;
     double opacity = 1.0;
     const bool has_hidden = read_integer(object, view_role ? "isHidden" : "hidden", &hidden);
-    const bool has_alpha = read_number(object, "alpha", &alpha);
+    const bool has_alpha = h884_read_number(object, "alpha", &alpha);
     const bool has_layer_hidden = read_integer(layer, "hidden", &layer_hidden);
-    const bool has_opacity = read_number(layer, "opacity", &opacity);
+    const bool has_opacity = h884_read_number(layer, "opacity", &opacity);
     CGRect bounds = CGRectZero;
     const bool has_bounds = h884_read_rect(object, view_role ? "bounds" : "frame", &bounds);
     id contents = read_object(layer, "contents");

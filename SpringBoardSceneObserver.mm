@@ -203,6 +203,12 @@ static volatile uint32_t gH884LoggedCommits;
 static volatile uint32_t gH884LoggedFlushes;
 static volatile uint32_t gH884LoggedContexts;
 static bool gH884ObserveOnly;
+static volatile uint32_t gH890WindowsSeen;
+static volatile uint32_t gH890ViewsSeen;
+static volatile uint32_t gH890LayersSeen;
+static volatile uint32_t gH890TextCandidates;
+static volatile uint32_t gH890TextNonEmpty;
+static volatile uint32_t gH890TextVisible;
 // H858: low two bits are 0/not-started, 1/entered, 2/returned; upper bits are
 // the enum step. The existing H848 stage bitmap remains unchanged.
 static volatile uint32_t gH858ConstructorTrace;
@@ -316,19 +322,26 @@ static bool h848_set_shell_activate_depth(unsigned depth)
 
 static void *h848_stage_worker(void *context __unused)
 {
-    char thread_name[32];
-    static_assert(sizeof(thread_name) >= 32,
-                  "H858 thread name must hold the stage bitmap and constructor state");
+    char thread_name[64];
+    static_assert(sizeof(thread_name) >= 64,
+            "H890 thread name must hold stages plus bounded text-walk counts");
     for (;;) {
         const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
         const uint32_t constructor_trace =
             __atomic_load_n(&gH858ConstructorTrace, __ATOMIC_ACQUIRE);
         const uint32_t text_trace =
             __atomic_load_n(&gH883TextTrace, __ATOMIC_ACQUIRE);
-        snprintf(thread_name, sizeof thread_name, "H848S-%08x-C%02u%u-U%04x-T%04x",
+        snprintf(thread_name, sizeof thread_name,
+                 "H848S-%08x-C%02u%u-U%04x-T%04x-D%u/%u/%u/%u/%u/%u",
                  stage, constructor_trace >> 2, constructor_trace & 3U,
                  __atomic_load_n(&gH877UIEventMask, __ATOMIC_ACQUIRE),
-                 text_trace & 0xffffU);
+                 text_trace & 0xffffU,
+                 __atomic_load_n(&gH890WindowsSeen, __ATOMIC_RELAXED),
+                 __atomic_load_n(&gH890ViewsSeen, __ATOMIC_RELAXED),
+                 __atomic_load_n(&gH890LayersSeen, __ATOMIC_RELAXED),
+                 __atomic_load_n(&gH890TextCandidates, __ATOMIC_RELAXED),
+                 __atomic_load_n(&gH890TextNonEmpty, __ATOMIC_RELAXED),
+                 __atomic_load_n(&gH890TextVisible, __ATOMIC_RELAXED));
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -2254,6 +2267,7 @@ static void snapshot_layer_tree(const char *scope, unsigned windowIndex,
     }
     gLayerTrail[depth] = address;
     --*budget;
+    __atomic_fetch_add(&gH890LayersSeen, 1, __ATOMIC_RELAXED);
     const char *layerClass = object_getClassName(layer);
     h884_record_text_object(scope, windowIndex, viewIndex, depth, layer, "layer");
     id contents = read_object(layer, "contents");
@@ -2461,6 +2475,7 @@ static void h884_record_text_object(const char *scope, unsigned window_index,
         !text_length && !attributed_length && !string_length)
         return;
 
+    __atomic_fetch_add(&gH890TextCandidates, 1, __ATOMIC_RELAXED);
     h848_stage_mark(kH884TextCandidate);
     const uintptr_t address = (uintptr_t) object;
     if (!h884_claim_object(address)) return;
@@ -2508,6 +2523,7 @@ static void h884_record_text_object(const char *scope, unsigned window_index,
         (has_opacity && opacity <= 0.0);
     const bool nonempty = text_length || attributed_length || string_length;
     if (nonempty) {
+        __atomic_fetch_add(&gH890TextNonEmpty, 1, __ATOMIC_RELAXED);
         h848_stage_mark(kH885TextNonEmpty);
         if (hidden_state) h848_stage_mark(kH885TextHidden);
         if (transparent) h848_stage_mark(kH885TextTransparent);
@@ -2518,8 +2534,10 @@ static void h884_record_text_object(const char *scope, unsigned window_index,
         if (contents) h848_stage_mark(kH885TextContentsPresent);
     }
     if (!hidden_state && !transparent &&
-        nonempty)
+        nonempty) {
+        __atomic_fetch_add(&gH890TextVisible, 1, __ATOMIC_RELAXED);
         h848_stage_mark(kH884TextVisible);
+    }
 }
 
 static void h884_record_layer_commit(const char *event, const char *kind, id layer)
@@ -3658,6 +3676,7 @@ static void snapshot_view_tree(const char *scope, unsigned windowIndex,
 {
     if (!view || depth > 6 || !viewBudget || *viewBudget == 0) return;
     --*viewBudget;
+    __atomic_fetch_add(&gH890ViewsSeen, 1, __ATOMIC_RELAXED);
     const unsigned currentView = (*viewIndex)++;
     unsigned long long hidden = 0;
     const bool hasHidden = read_integer(view, "isHidden", &hidden);
@@ -3759,7 +3778,10 @@ static void snapshot_windows(const char *scope, id owner, unsigned sample)
     for (unsigned long long index = 0; index < count && index < 8; ++index) {
         id window = ((id (*)(id, SEL, unsigned long long)) objc_msgSend)(
             windows, @selector(objectAtIndex:), index);
-        if (window) snapshot_window(scope, (unsigned) index, window, sample);
+        if (window) {
+            __atomic_fetch_add(&gH890WindowsSeen, 1, __ATOMIC_RELAXED);
+            snapshot_window(scope, (unsigned) index, window, sample);
+        }
     }
 }
 
@@ -3769,6 +3791,12 @@ static void h884_text_snapshot(const char *phase)
     const unsigned pass = __atomic_fetch_add(
         &gH884SnapshotPasses, 1, __ATOMIC_ACQ_REL);
     if (pass >= 4) return;
+    __atomic_store_n(&gH890WindowsSeen, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gH890ViewsSeen, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gH890LayersSeen, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gH890TextCandidates, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gH890TextNonEmpty, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gH890TextVisible, 0, __ATOMIC_RELAXED);
     h848_stage_mark(kH884TextSnapshot);
 
     id application = gObservedApplication;

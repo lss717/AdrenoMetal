@@ -235,13 +235,14 @@ struct DyldInterpose {
     const void *replacee;
 };
 
+// Do not interpose __BKHIDNoteUserEventOccurredOnDisplay: the observed dylib
+// has no guaranteed access to the original symbol, and replacing it without
+// forwarding suppresses the native backboardd input notification.
 __attribute__((used, section("__DATA,__interpose")))
 static const DyldInterpose gH859Interpose[] = {
     {(const void *)h859_gs_register, (const void *)GSRegisterPurpleNamedPort},
     {(const void *)h859_dispatch_mach_connect, (const void *)dispatch_mach_connect},
     {(const void *)h859_dispatch_mach_mig_demux, (const void *)dispatch_mach_mig_demux},
-    {(const void *)h877_bkhid_note_user_event,
-     (const void *)_BKHIDNoteUserEventOccurredOnDisplay},
 };
 
 __attribute__((constructor(101), used)) static void h859_backboardd_observer_load(void)

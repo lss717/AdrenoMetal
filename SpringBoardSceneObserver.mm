@@ -2445,11 +2445,6 @@ static uint32_t h884_text_class_mask(const char *name)
     return mask;
 }
 
-static bool h884_text_class(const char *name)
-{
-    return h884_text_class_mask(name) != 0;
-}
-
 static bool h884_claim_object(uintptr_t address)
 {
     static uintptr_t seen[12];

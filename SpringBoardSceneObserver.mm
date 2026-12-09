@@ -209,6 +209,12 @@ static volatile uint32_t gH890LayersSeen;
 static volatile uint32_t gH890TextCandidates;
 static volatile uint32_t gH890TextNonEmpty;
 static volatile uint32_t gH890TextVisible;
+// H900: CALayer-backed text is normally rasterized into contents, so an empty
+// NSString/attributedText does not prove the layer is visually empty.
+static volatile uint32_t gH890TextWithContents;
+static volatile uint32_t gH890TextPositiveBounds;
+static volatile uint32_t gH890TextClassMask;
+static volatile uint32_t gH900TextPaintedCandidates;
 // H858: low two bits are 0/not-started, 1/entered, 2/returned; upper bits are
 // the enum step. The existing H848 stage bitmap remains unchanged.
 static volatile uint32_t gH858ConstructorTrace;
@@ -332,7 +338,7 @@ static void *h848_stage_worker(void *context __unused)
         const uint32_t text_trace =
             __atomic_load_n(&gH883TextTrace, __ATOMIC_ACQUIRE);
         snprintf(thread_name, sizeof thread_name,
-                 "H848S-%08x-C%02u%u-U%04x-T%04x-D%u/%u/%u/%u/%u/%u",
+                 "H848S-%08x-C%02u%u-U%04x-T%04x-D%x/%x/%x/%x/%x/%x/%x/%x/%x/%x",
                  stage, constructor_trace >> 2, constructor_trace & 3U,
                  __atomic_load_n(&gH877UIEventMask, __ATOMIC_ACQUIRE),
                  text_trace & 0xffffU,
@@ -341,7 +347,11 @@ static void *h848_stage_worker(void *context __unused)
                  __atomic_load_n(&gH890LayersSeen, __ATOMIC_RELAXED),
                  __atomic_load_n(&gH890TextCandidates, __ATOMIC_RELAXED),
                  __atomic_load_n(&gH890TextNonEmpty, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH890TextVisible, __ATOMIC_RELAXED));
+                 __atomic_load_n(&gH890TextVisible, __ATOMIC_RELAXED),
+                 __atomic_load_n(&gH890TextWithContents, __ATOMIC_RELAXED),
+                 __atomic_load_n(&gH890TextPositiveBounds, __ATOMIC_RELAXED),
+                 __atomic_load_n(&gH890TextClassMask, __ATOMIC_RELAXED),
+                 __atomic_load_n(&gH900TextPaintedCandidates, __ATOMIC_RELAXED));
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -2422,12 +2432,22 @@ static uint32_t h884_color_value(id object)
            ((blue & 0xffU) << 8) | (alpha & 0xffU);
 }
 
+static uint32_t h884_text_class_mask(const char *name)
+{
+    if (!name) return 0;
+    uint32_t mask = 0;
+    if (strstr(name, "Label")) mask |= 1U << 0;
+    if (strstr(name, "Text")) mask |= 1U << 1;
+    if (strstr(name, "String")) mask |= 1U << 2;
+    if (strstr(name, "Clock")) mask |= 1U << 3;
+    if (strstr(name, "Date")) mask |= 1U << 4;
+    if (strstr(name, "StatusBar")) mask |= 1U << 5;
+    return mask;
+}
+
 static bool h884_text_class(const char *name)
 {
-    if (!name) return false;
-    return strstr(name, "Label") || strstr(name, "Text") ||
-           strstr(name, "String") || strstr(name, "Clock") ||
-           strstr(name, "Date") || strstr(name, "StatusBar");
+    return h884_text_class_mask(name) != 0;
 }
 
 static bool h884_claim_object(uintptr_t address)
@@ -2471,11 +2491,14 @@ static void h884_record_text_object(const char *scope, unsigned window_index,
     const unsigned long long text_length = h884_object_length(text);
     const unsigned long long attributed_length = h884_object_length(attributed);
     const unsigned long long string_length = h884_object_length(string);
-    if (!h884_text_class(object_class) && !h884_text_class(class_name_or_nil(layer)) &&
-        !text_length && !attributed_length && !string_length)
+    const char *layer_class = class_name_or_nil(layer);
+    const uint32_t classMask = h884_text_class_mask(object_class) |
+                               h884_text_class_mask(layer_class);
+    if (!classMask && !text_length && !attributed_length && !string_length)
         return;
 
     __atomic_fetch_add(&gH890TextCandidates, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_or(&gH890TextClassMask, classMask, __ATOMIC_RELAXED);
     h848_stage_mark(kH884TextCandidate);
     const uintptr_t address = (uintptr_t) object;
     if (!h884_claim_object(address)) return;
@@ -2508,7 +2531,7 @@ static void h884_record_text_object(const char *scope, unsigned window_index,
     line_reserved("event=h884_text_state obj=%p window=%p windowClass=%.24s kind=%s hidden=%llu hasHidden=%d alpha=%.3f layerClass=%.28s layerHidden=%llu hasLayerHidden=%d opacity=%.3f contents=%d context=%d contextId=0x%llx bounds=%d,%.0f,%.0f,%.0f,%.0f text=%llu attr=%llu str=%llu color=%08x",
                   (__bridge void *) object, (__bridge void *) window,
                   class_name_or_nil(window), kind, hidden, has_hidden ? 1 : 0,
-                  has_alpha ? alpha : -1.0, class_name_or_nil(layer),
+                  has_alpha ? alpha : -1.0, layer_class,
                   layer_hidden, has_layer_hidden ? 1 : 0,
                   has_opacity ? opacity : -1.0, contents ? 1 : 0,
                   has_context ? 1 : 0, context_id, has_bounds ? 1 : 0,
@@ -2522,6 +2545,14 @@ static void h884_record_text_object(const char *scope, unsigned window_index,
     const bool transparent = (has_alpha && alpha <= 0.0) ||
         (has_opacity && opacity <= 0.0);
     const bool nonempty = text_length || attributed_length || string_length;
+    if (contents)
+        __atomic_fetch_add(&gH890TextWithContents, 1, __ATOMIC_RELAXED);
+    if (has_bounds && bounds.size.width > 0.0 && bounds.size.height > 0.0)
+        __atomic_fetch_add(&gH890TextPositiveBounds, 1, __ATOMIC_RELAXED);
+    const bool positive_bounds =
+        has_bounds && bounds.size.width > 0.0 && bounds.size.height > 0.0;
+    if (contents && positive_bounds)
+        __atomic_fetch_add(&gH900TextPaintedCandidates, 1, __ATOMIC_RELAXED);
     if (nonempty) {
         __atomic_fetch_add(&gH890TextNonEmpty, 1, __ATOMIC_RELAXED);
         h848_stage_mark(kH885TextNonEmpty);
@@ -3797,6 +3828,10 @@ static void h884_text_snapshot(const char *phase)
     __atomic_store_n(&gH890TextCandidates, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&gH890TextNonEmpty, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&gH890TextVisible, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gH890TextWithContents, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gH890TextPositiveBounds, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gH890TextClassMask, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gH900TextPaintedCandidates, 0, __ATOMIC_RELAXED);
     h848_stage_mark(kH884TextSnapshot);
 
     id application = gObservedApplication;

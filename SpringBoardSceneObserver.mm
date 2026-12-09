@@ -221,7 +221,6 @@ static volatile uint32_t gH900TextPaintedCandidates;
 // H858: low two bits are 0/not-started, 1/entered, 2/returned; upper bits are
 // the enum step. The existing H848 stage bitmap remains unchanged.
 static volatile uint32_t gH858ConstructorTrace;
-static volatile uint32_t gH919TimingMask;
 static pthread_key_t gH848ShellActivateKey;
 static bool gH848ShellActivateKeyReady;
 
@@ -371,25 +370,6 @@ static void h848_start_stage_worker(void)
     }
 }
 
-static uint64_t h919_time_ns(void)
-{
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-}
-
-static void h919_timing_once(unsigned bit, const char *stage,
-                             const char *state, id object)
-{
-    const uint32_t token = 1u << bit;
-    if (__atomic_fetch_or(&gH919TimingMask, token, __ATOMIC_ACQ_REL) & token)
-        return;
-    uint64_t tid = 0;
-    (void) pthread_threadid_np(NULL, &tid);
-    line("NATIVE_H919_TIMING: stage=%s state=%s t_ns=%llu tid=%llu main=%d object=%p class=%s",
-         stage, state, (unsigned long long) h919_time_ns(),
-         (unsigned long long) tid, pthread_main_np(),
-         (__bridge void *) object, class_name_or_nil(object));
-}
-
 static BOOL trace_by_setup_assistant_needs_to_run(void)
 {
     line("event=h547_by_setup_assistant_needs_to_run_bypass pid=%d thread=%p main=%d",
@@ -499,7 +479,6 @@ static void h853_start_did_finish_sampler(void)
 static void trace_springboard_application_did_finish(
     id self, SEL selector, id notification)
 {
-    h919_timing_once(0, "did-finish", "enter", self);
     h848_stage_mark(kH848DidFinishEnter);
     line("event=h541_did_finish_enter pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
@@ -518,7 +497,6 @@ static void trace_springboard_application_did_finish(
          getpid(), (void *) pthread_self(), pthread_main_np());
     line("event=h685_f_done pid=%d ran=%d", getpid(), 1);
     gDidFinishReturned = true;
-    h919_timing_once(1, "did-finish", "return", self);
     schedule_application_scene_probe(0);
     log_application_scene_state("h542_after_did_finish");
 
@@ -615,7 +593,6 @@ static void h704_patch_block(id result, const char *cls)
  * NATIVE_TRAP_BLOCK line at the fault can be paired by object pointer. */
 static id trace_springboard_complete_startup(id self, SEL selector, id scene)
 {
-    h919_timing_once(2, "complete-startup", "enter", scene);
     h848_stage_mark(kH848CompleteStartupEnter);
     rearm_exception_reporters("complete-startup-enter");
     line("event=h557_complete_startup_enter pid=%d thread=%p main=%d scene=%p",
@@ -653,7 +630,6 @@ static id trace_springboard_complete_startup(id self, SEL selector, id scene)
          (unsigned long)h700_words[0], (unsigned long)h700_words[1],
          (unsigned long)h700_words[2], h704_caught);
     h704_patch_block(result, h700_class);
-    h919_timing_once(3, "complete-startup", "return", result);
     h848_stage_mark(kH848CompleteStartupReturn);
     return result;
 }
@@ -857,7 +833,6 @@ static id trace_sbhiconmanager_localized_folder_name(
 static void trace_sbhiconmanager_default_widget_intent(
     id self, SEL selector, id widget, id icon, id viewController)
 {
-    h919_timing_once(6, "default-widget", "intent", widget);
     (void)selector;
     (void)widget;
     (void)icon;
@@ -941,7 +916,6 @@ static void h685_f_sync_calibration(void)
 
 static void trace_application_run(id self, SEL selector)
 {
-    h919_timing_once(7, "ui-run", "enter", self);
     h848_stage_mark(kH848ApplicationRun);
     rearm_exception_reporters("ui-run-enter");
     {
@@ -956,18 +930,15 @@ static void trace_application_run(id self, SEL selector)
     gDidFinishReturned = true;
     schedule_h557_post_run_snapshot();
     ((void (*)(id, SEL)) gApplicationRunOriginal)(self, selector);
-    h919_timing_once(8, "ui-run", "return", self);
     line("event=h557_ui_run_return pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
 }
 
 static void trace_springboard_start_system_status_server(id self, SEL selector)
 {
-    h919_timing_once(4, "status-server", "enter", self);
     line("event=h542_status_server_bypass_enter pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
     ((void (*)(id, SEL)) gSpringBoardStartSystemStatusServer)(self, selector);
-    h919_timing_once(5, "status-server", "return", self);
     line("event=h542_status_server_bypass_return pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
 }
@@ -3101,7 +3072,6 @@ static void trace_layer_did_commit(id self, SEL selector, id layer)
  * zero would be indeterminate rather than evidence. */
 static void trace_transaction_flush_public(id self, SEL selector)
 {
-    h919_timing_once(9, "tx-flush-public", "enter", self);
     ++gTxFlushCount;
     h848_stage_mark(kH884TxFlush);
     const unsigned flushSlot = __atomic_fetch_add(
@@ -3112,15 +3082,12 @@ static void trace_transaction_flush_public(id self, SEL selector)
                       (unsigned) flushSlot + 1);
     }
     ((void (*)(id, SEL)) gTransactionFlushPublicOriginal)(self, selector);
-    h919_timing_once(10, "tx-flush-public", "return", self);
 }
 
 static void trace_transaction_commit_public(id self, SEL selector)
 {
-    h919_timing_once(11, "tx-commit-public", "enter", self);
     ++gTxCommitCount;
     ((void (*)(id, SEL)) gTransactionCommitPublicOriginal)(self, selector);
-    h919_timing_once(12, "tx-commit-public", "return", self);
 }
 
 
@@ -3193,7 +3160,6 @@ static void trace_window_scene_visible(id self, SEL selector, id window)
 {
     ((void (*)(id, SEL, id)) gWindowSceneDidBecomeVisible)(
         self, selector, window);
-    h919_timing_once(13, "scene-visible", "return", window);
     __atomic_fetch_or(&gH877UIEventMask, 1u << 5, __ATOMIC_RELEASE);
     log_window_visibility("uiwindow_scene_visible", window, YES);
 }

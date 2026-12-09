@@ -194,6 +194,9 @@ enum : uint32_t {
 };
 
 static volatile uint32_t gH848StageMask;
+// H877 bits 0-9 track application/window sendEvent. H901 extends the same mask:
+// 10=UIEvent touches, 11=nonempty allTouches, 12-16=began/moved/stationary/
+// ended/cancelled, 17=unknown phase. No per-event text or new worker.
 static volatile uint32_t gH877UIEventMask;
 static volatile uint32_t gH883TextTrace;
 static volatile uint32_t gH883ProbeRuns;
@@ -3164,7 +3167,23 @@ static void trace_window_scene_visible(id self, SEL selector, id window)
 static void trace_application_send_event(id self, SEL selector, id event)
 {
     __atomic_fetch_or(&gH877UIEventMask, 1u << 0, __ATOMIC_RELEASE);
-    if (event) __atomic_fetch_or(&gH877UIEventMask, 1u << 6, __ATOMIC_RELEASE);
+    if (event) {
+        __atomic_fetch_or(&gH877UIEventMask, 1u << 6, __ATOMIC_RELEASE);
+        unsigned long long event_type = 0;
+        if (read_integer(event, "type", &event_type) && event_type == 0) {
+            __atomic_fetch_or(&gH877UIEventMask, 1u << 10, __ATOMIC_RELEASE);
+        }
+        id touches = normalized_collection(read_object(event, "allTouches"));
+        if (collection_count(touches)) {
+            __atomic_fetch_or(&gH877UIEventMask, 1u << 11, __ATOMIC_RELEASE);
+            id touch = collection_object_at(touches, 0);
+            unsigned long long phase = 0;
+            if (read_integer(touch, "phase", &phase)) {
+                const unsigned bit = phase <= 4 ? 12u + (unsigned) phase : 17u;
+                __atomic_fetch_or(&gH877UIEventMask, 1u << bit, __ATOMIC_RELEASE);
+            }
+        }
+    }
     ((void (*)(id, SEL, id)) gApplicationSendEventOriginal)(self, selector, event);
     __atomic_fetch_or(&gH877UIEventMask, 1u << 1, __ATOMIC_RELEASE);
 }

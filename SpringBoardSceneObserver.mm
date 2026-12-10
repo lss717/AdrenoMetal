@@ -42,6 +42,7 @@ extern "C" const char *getprogname(void);
 extern "C" uint32_t h539_installer_state(void);
 extern "C" BOOL BYSetupAssistantNeedsToRun(void);
 extern "C" void BYSetupAssistantPrepareLaunchSentinel(void);
+extern "C" BOOL Internal_BYSetupAssistantNeedsToRun(void);
 extern "C" id objc_msgSendSuper2(struct objc_super *, SEL);
 
 static const uint32_t kTunnelMagic = 0x4e544e4c; /* 'NTNL' */
@@ -396,6 +397,33 @@ static BOOL trace_by_setup_assistant_needs_to_run(void)
     return NO;
 }
 
+/* H952: SpringBoard's SBSetupManager calls the underscored internal entry
+ * directly, so the exported interpose above is not sufficient. Resolve and
+ * sample the original once per call, publish a bounded reserved/NSLog record,
+ * and prevent the Setup welcome flow from re-entering. */
+static BOOL trace_internal_by_setup_assistant_needs_to_run(void)
+{
+    typedef BOOL (*NeedsToRunFn)(void);
+    static NeedsToRunFn original;
+    static volatile unsigned calls;
+    if (!original) {
+        original = (NeedsToRunFn)dlsym(RTLD_NEXT,
+            "Internal_BYSetupAssistantNeedsToRun");
+    }
+    const BOOL observed = original ? original() : YES;
+    const unsigned call = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
+    if (call <= 8) {
+        char text[kMaxLog + 1];
+        snprintf(text, sizeof text,
+            "event=h952_internal_setup_needs_to_run call=%u thread=%llu main=%d observed=%d forced=0 pid=%d",
+            call, (unsigned long long)pthread_mach_thread_np(pthread_self()),
+            pthread_main_np(), observed ? 1 : 0, getpid());
+        NSLog(@"%s", text);
+        line_reserved("%s", text);
+    }
+    return NO;
+}
+
 static void trace_by_setup_assistant_prepare_launch_sentinel(void)
 {
     line("event=h548_by_setup_prepare_launch_sentinel_bypass pid=%d thread=%p main=%d",
@@ -416,6 +444,10 @@ static const DyldInterpose gSetupAssistantInterpose[] = {
     {
         (const void *) trace_by_setup_assistant_prepare_launch_sentinel,
         (const void *) BYSetupAssistantPrepareLaunchSentinel,
+    },
+    {
+        (const void *) trace_internal_by_setup_assistant_needs_to_run,
+        (const void *) Internal_BYSetupAssistantNeedsToRun,
     },
 };
 
@@ -1367,11 +1399,11 @@ static void start_setup_return_sampler(void)
 
 static void trace_springboard_setup_hud(id self, SEL selector)
 {
-    line("event=h550_setup_hud_enter pid=%d thread=%p main=%d object=%p",
+    line_reserved("event=h550_setup_hud_enter pid=%d thread=%p main=%d object=%p",
          getpid(), (void *) pthread_self(), pthread_main_np(),
          (__bridge void *) self);
     ((void (*)(id, SEL)) gSpringBoardSetupHUDOriginal)(self, selector);
-    line("event=h550_setup_hud_return pid=%d thread=%p main=%d object=%p",
+    line_reserved("event=h550_setup_hud_return pid=%d thread=%p main=%d object=%p",
          getpid(), (void *) pthread_self(), pthread_main_np(),
          (__bridge void *) self);
 }
@@ -1419,12 +1451,12 @@ static id trace_ringer_control_init(id self, SEL selector,
 
 static id trace_springboard_setup_manager_init(id self, SEL selector)
 {
-    line("event=h546_setup_manager_init_enter pid=%d thread=%p main=%d object=%p",
+    line_reserved("event=h546_setup_manager_init_enter pid=%d thread=%p main=%d object=%p",
          getpid(), (void *) pthread_self(), pthread_main_np(),
          (__bridge void *) self);
     id manager = ((id (*)(id, SEL)) gSpringBoardSetupManagerInitOriginal)(
         self, selector);
-    line("event=h546_setup_manager_init_return pid=%d thread=%p main=%d object=%p",
+    line_reserved("event=h546_setup_manager_init_return pid=%d thread=%p main=%d object=%p",
          getpid(), (void *) pthread_self(), pthread_main_np(),
          (__bridge void *) manager);
     start_setup_return_sampler();

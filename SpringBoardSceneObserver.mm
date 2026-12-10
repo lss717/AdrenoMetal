@@ -138,6 +138,10 @@ static volatile uint64_t gH947CompleteStartupMainTid;
 static volatile int gH949DirectUnlockStarted;
 static volatile int gH949DirectUnlockIssued;
 static volatile int gH949DirectUnlockManagerSeen;
+// H950 exports the bounded unlock state through the existing H848 stage D/N
+// field: 1=scheduled, 2=manager, 3=unsupported, 4=request sent,
+// 5=completion-unlocked, 6=completion-still-locked, 7=timeout.
+static volatile uint32_t gH950DirectUnlockState;
 
 enum : uint32_t {
     kH947WrapperEnter = 1u << 0,
@@ -368,7 +372,8 @@ static void *h848_stage_worker(void *context __unused)
                  __atomic_load_n(&gH890TextWithContents, __ATOMIC_RELAXED),
                  __atomic_load_n(&gH890TextPositiveBounds, __ATOMIC_RELAXED),
                  __atomic_load_n(&gH890TextClassMask, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH900TextPaintedCandidates, __ATOMIC_RELAXED));
+                 __atomic_load_n(&gH900TextPaintedCandidates, __ATOMIC_RELAXED) |
+                 (__atomic_load_n(&gH950DirectUnlockState, __ATOMIC_ACQUIRE) << 16));
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -581,6 +586,20 @@ static void h947_start_complete_startup_sampler(void)
 
 static void h949_direct_unlock_attempt(unsigned attempt);
 
+static void h950_unlock_status(uint32_t state, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+static void h950_unlock_status(uint32_t state, const char *format, ...)
+{
+    char text[kMaxLog + 1];
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(text, sizeof text, format, arguments);
+    va_end(arguments);
+    __atomic_store_n(&gH950DirectUnlockState, state, __ATOMIC_RELEASE);
+    NSLog(@"%s", text);
+    line_reserved("%s", text);
+}
+
 static void h949_schedule_direct_unlock_attempt(unsigned attempt)
 {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC),
@@ -605,20 +624,29 @@ static void h949_direct_unlock_attempt(unsigned attempt)
     }
     if (manager && !__atomic_exchange_n(&gH949DirectUnlockManagerSeen, 1,
                                         __ATOMIC_ACQ_REL)) {
-        line_reserved("event=h949_direct_unlock manager=ready attempt=%u pid=%d",
-                      attempt, getpid());
+        h950_unlock_status(2,
+            "event=h950_unlock_manager attempt=%u pid=%d", attempt, getpid());
     }
 
     SEL lockedSelector = NSSelectorFromString(@"isUILocked");
     BOOL locked = manager && [(id)manager respondsToSelector:lockedSelector] &&
         ((BOOL (*)(id, SEL))objc_msgSend)(manager, lockedSelector);
-    if (!manager || !locked) {
+    if (!manager) {
         if (attempt < 60) {
             h949_schedule_direct_unlock_attempt(attempt + 1);
         } else {
-            line_reserved("event=h949_direct_unlock result=timeout manager=%d locked=%d attempts=%u pid=%d",
-                          manager ? 1 : 0, locked ? 1 : 0, attempt + 1, getpid());
+            h950_unlock_status(7,
+                "event=h950_unlock_timeout manager=0 locked=%d attempts=%u pid=%d",
+                locked ? 1 : 0, attempt + 1, getpid());
         }
+        return;
+    }
+
+    // SpringBoard's setup/welcome path can present a visible lock-like screen
+    // while isUILocked is still false. Give the normal state machine five
+    // polling intervals, then issue the same bounded request once anyway.
+    if (!locked && attempt < 5) {
+        h949_schedule_direct_unlock_attempt(attempt + 1);
         return;
     }
 
@@ -637,10 +665,11 @@ static void h949_direct_unlock_attempt(unsigned attempt)
             NSSelectorFromString([NSString stringWithUTF8String:setterNames[index]])];
     }
     if (!selectorsReady) {
-        line_reserved("event=h949_direct_unlock result=unsupported manager=%d request=%d unlock=%d locked=1 pid=%d",
-                      manager ? 1 : 0, requestClass ? 1 : 0,
-                      manager && [(id)manager respondsToSelector:unlockSelector] ? 1 : 0,
-                      getpid());
+        h950_unlock_status(3,
+            "event=h950_unlock_unsupported manager=%d request=%d unlock=%d locked=%d pid=%d",
+            manager ? 1 : 0, requestClass ? 1 : 0,
+            manager && [(id)manager respondsToSelector:unlockSelector] ? 1 : 0,
+            locked ? 1 : 0, getpid());
         return;
     }
     if (__atomic_exchange_n(&gH949DirectUnlockIssued, 1, __ATOMIC_ACQ_REL)) {
@@ -649,8 +678,9 @@ static void h949_direct_unlock_attempt(unsigned attempt)
 
     id request = [[requestClass alloc] init];
     if (!request) {
-        line_reserved("event=h949_direct_unlock result=request_alloc_failed locked=1 pid=%d",
-                      getpid());
+        h950_unlock_status(3,
+            "event=h950_unlock_unsupported request_alloc=0 locked=%d pid=%d",
+            locked ? 1 : 0, getpid());
         return;
     }
     ((void (*)(id, SEL, long))objc_msgSend)(
@@ -664,15 +694,17 @@ static void h949_direct_unlock_attempt(unsigned attempt)
     ((void (*)(id, SEL, BOOL))objc_msgSend)(
         request, NSSelectorFromString(@"setForceAlertAuthenticationUI:"), NO);
 
-    const BOOL accepted = ((BOOL (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
         manager, unlockSelector, request, YES, nil);
-    line_reserved("event=h949_direct_unlock result=issued accepted=%d source=1 intent=1 attempt=%u pid=%d",
-                  accepted ? 1 : 0, attempt, getpid());
+    h950_unlock_status(4,
+        "event=h950_unlock_request source=1 intent=1 locked_before=%d forced=%d attempt=%u pid=%d",
+        locked ? 1 : 0, locked ? 0 : 1, attempt, getpid());
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1LL * NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{
         BOOL after = ((BOOL (*)(id, SEL))objc_msgSend)(manager, lockedSelector);
-        line_reserved("event=h949_direct_unlock result=completion locked_after=%d pid=%d",
-                      after ? 1 : 0, getpid());
+        h950_unlock_status(after ? 6 : 5,
+            "event=h950_unlock_completion locked_after=%d pid=%d",
+            after ? 1 : 0, getpid());
     });
 }
 
@@ -681,8 +713,8 @@ static void h949_schedule_direct_unlock(void)
     if (__atomic_exchange_n(&gH949DirectUnlockStarted, 1, __ATOMIC_ACQ_REL)) {
         return;
     }
-    line_reserved("event=h949_direct_unlock result=scheduled delay_s=2 pid=%d",
-                  getpid());
+    h950_unlock_status(1,
+        "event=h950_unlock_scheduled delay_s=2 pid=%d", getpid());
     h949_schedule_direct_unlock_attempt(0);
 }
 

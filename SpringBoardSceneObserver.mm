@@ -135,6 +135,9 @@ static volatile uint64_t gH853DidFinishMainTid;
 static bool gH947CompleteStartupSamplerStarted;
 static volatile uint32_t gH947CompleteStartupPhase;
 static volatile uint64_t gH947CompleteStartupMainTid;
+static volatile int gH949DirectUnlockStarted;
+static volatile int gH949DirectUnlockIssued;
+static volatile int gH949DirectUnlockManagerSeen;
 
 enum : uint32_t {
     kH947WrapperEnter = 1u << 0,
@@ -576,6 +579,113 @@ static void h947_start_complete_startup_sampler(void)
     }
 }
 
+static void h949_direct_unlock_attempt(unsigned attempt);
+
+static void h949_schedule_direct_unlock_attempt(unsigned attempt)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        h949_direct_unlock_attempt(attempt);
+    });
+}
+
+/*
+ * H949: a lock-screen device without a working edge gesture still exposes
+ * SpringBoard's own unlock transaction. Ask only for the manager SpringBoard
+ * has already created, wait a bounded interval for it to lock, and issue one
+ * request from the main thread. This is deliberately not an unlock loop.
+ */
+static void h949_direct_unlock_attempt(unsigned attempt)
+{
+    Class managerClass = NSClassFromString(@"SBLockScreenManager");
+    id manager = nil;
+    SEL existing = NSSelectorFromString(@"sharedInstanceIfExists");
+    if (managerClass && [(id)managerClass respondsToSelector:existing]) {
+        manager = ((id (*)(id, SEL))objc_msgSend)((id)managerClass, existing);
+    }
+    if (manager && !__atomic_exchange_n(&gH949DirectUnlockManagerSeen, 1,
+                                        __ATOMIC_ACQ_REL)) {
+        line_reserved("event=h949_direct_unlock manager=ready attempt=%u pid=%d",
+                      attempt, getpid());
+    }
+
+    SEL lockedSelector = NSSelectorFromString(@"isUILocked");
+    BOOL locked = manager && [(id)manager respondsToSelector:lockedSelector] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(manager, lockedSelector);
+    if (!manager || !locked) {
+        if (attempt < 60) {
+            h949_schedule_direct_unlock_attempt(attempt + 1);
+        } else {
+            line_reserved("event=h949_direct_unlock result=timeout manager=%d locked=%d attempts=%u pid=%d",
+                          manager ? 1 : 0, locked ? 1 : 0, attempt + 1, getpid());
+        }
+        return;
+    }
+
+    Class requestClass = NSClassFromString(@"SBLockScreenUnlockRequest");
+    SEL unlockSelector = NSSelectorFromString(
+        @"_unlockWithRequest:cancelPendingRequests:completion:");
+    const char *setterNames[] = {
+        "setSource:", "setIntent:", "setName:",
+        "setWantsBiometricPresentation:", "setForceAlertAuthenticationUI:",
+    };
+    bool selectorsReady = manager && requestClass &&
+        [(id)manager respondsToSelector:unlockSelector];
+    for (size_t index = 0; selectorsReady &&
+         index < sizeof(setterNames) / sizeof(setterNames[0]); ++index) {
+        selectorsReady = [(id)requestClass instancesRespondToSelector:
+            NSSelectorFromString([NSString stringWithUTF8String:setterNames[index]])];
+    }
+    if (!selectorsReady) {
+        line_reserved("event=h949_direct_unlock result=unsupported manager=%d request=%d unlock=%d locked=1 pid=%d",
+                      manager ? 1 : 0, requestClass ? 1 : 0,
+                      manager && [(id)manager respondsToSelector:unlockSelector] ? 1 : 0,
+                      getpid());
+        return;
+    }
+    if (__atomic_exchange_n(&gH949DirectUnlockIssued, 1, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+
+    id request = [[requestClass alloc] init];
+    if (!request) {
+        line_reserved("event=h949_direct_unlock result=request_alloc_failed locked=1 pid=%d",
+                      getpid());
+        return;
+    }
+    ((void (*)(id, SEL, long))objc_msgSend)(
+        request, NSSelectorFromString(@"setSource:"), 1);
+    ((void (*)(id, SEL, long))objc_msgSend)(
+        request, NSSelectorFromString(@"setIntent:"), 1);
+    ((void (*)(id, SEL, id))objc_msgSend)(
+        request, NSSelectorFromString(@"setName:"), @"UniXNU direct unlock");
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(
+        request, NSSelectorFromString(@"setWantsBiometricPresentation:"), NO);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(
+        request, NSSelectorFromString(@"setForceAlertAuthenticationUI:"), NO);
+
+    const BOOL accepted = ((BOOL (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+        manager, unlockSelector, request, YES, nil);
+    line_reserved("event=h949_direct_unlock result=issued accepted=%d source=1 intent=1 attempt=%u pid=%d",
+                  accepted ? 1 : 0, attempt, getpid());
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1LL * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        BOOL after = ((BOOL (*)(id, SEL))objc_msgSend)(manager, lockedSelector);
+        line_reserved("event=h949_direct_unlock result=completion locked_after=%d pid=%d",
+                      after ? 1 : 0, getpid());
+    });
+}
+
+static void h949_schedule_direct_unlock(void)
+{
+    if (__atomic_exchange_n(&gH949DirectUnlockStarted, 1, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    line_reserved("event=h949_direct_unlock result=scheduled delay_s=2 pid=%d",
+                  getpid());
+    h949_schedule_direct_unlock_attempt(0);
+}
+
 static void trace_springboard_application_did_finish(
     id self, SEL selector, id notification)
 {
@@ -740,6 +850,7 @@ static id trace_springboard_complete_startup(id self, SEL selector, id scene)
     h848_stage_mark(kH848CompleteStartupReturn);
     __atomic_fetch_or(&gH947CompleteStartupPhase, kH947WrapperReturn,
                       __ATOMIC_RELEASE);
+    h949_schedule_direct_unlock();
     return result;
 }
 

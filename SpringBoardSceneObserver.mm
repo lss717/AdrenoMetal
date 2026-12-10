@@ -42,7 +42,6 @@ extern "C" const char *getprogname(void);
 extern "C" uint32_t h539_installer_state(void);
 extern "C" BOOL BYSetupAssistantNeedsToRun(void);
 extern "C" void BYSetupAssistantPrepareLaunchSentinel(void);
-extern "C" BOOL Internal_BYSetupAssistantNeedsToRun(void);
 extern "C" id objc_msgSendSuper2(struct objc_super *, SEL);
 
 static const uint32_t kTunnelMagic = 0x4e544e4c; /* 'NTNL' */
@@ -401,27 +400,23 @@ static BOOL trace_by_setup_assistant_needs_to_run(void)
  * directly, so the exported interpose above is not sufficient. Resolve and
  * sample the original once per call, publish a bounded reserved/NSLog record,
  * and prevent the Setup welcome flow from re-entering. */
-static BOOL trace_internal_by_setup_assistant_needs_to_run(void)
+static void h954_probe_internal_setup(const char *site)
 {
     typedef BOOL (*NeedsToRunFn)(void);
-    static NeedsToRunFn original;
-    static volatile unsigned calls;
-    if (!original) {
-        original = (NeedsToRunFn)dlsym(RTLD_NEXT,
-            "Internal_BYSetupAssistantNeedsToRun");
-    }
-    const BOOL observed = original ? original() : YES;
-    const unsigned call = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
-    if (call <= 8) {
-        char text[kMaxLog + 1];
-        snprintf(text, sizeof text,
-            "event=h952_internal_setup_needs_to_run call=%u thread=%llu main=%d observed=%d forced=0 pid=%d",
-            call, (unsigned long long)pthread_mach_thread_np(pthread_self()),
-            pthread_main_np(), observed ? 1 : 0, getpid());
-        NSLog(@"%s", text);
-        line_reserved("%s", text);
-    }
-    return NO;
+    static volatile int probed;
+    if (__atomic_exchange_n(&probed, 1, __ATOMIC_ACQ_REL)) return;
+    void *framework = dlopen(
+        "/System/Library/PrivateFrameworks/SetupAssistant.framework/SetupAssistant",
+        RTLD_NOW | RTLD_LOCAL);
+    NeedsToRunFn function = framework ? (NeedsToRunFn)dlsym(framework,
+        "Internal_BYSetupAssistantNeedsToRun") : NULL;
+    const BOOL observed = function ? function() : YES;
+    char text[kMaxLog + 1];
+    snprintf(text, sizeof text,
+        "event=h954_internal_setup_needs_to_run site=%s handle=%d symbol=%d observed=%d pid=%d",
+        site, framework ? 1 : 0, function ? 1 : 0, observed ? 1 : 0, getpid());
+    NSLog(@"%s", text);
+    line_reserved("%s", text);
 }
 
 static void trace_by_setup_assistant_prepare_launch_sentinel(void)
@@ -444,10 +439,6 @@ static const DyldInterpose gSetupAssistantInterpose[] = {
     {
         (const void *) trace_by_setup_assistant_prepare_launch_sentinel,
         (const void *) BYSetupAssistantPrepareLaunchSentinel,
-    },
-    {
-        (const void *) trace_internal_by_setup_assistant_needs_to_run,
-        (const void *) Internal_BYSetupAssistantNeedsToRun,
     },
 };
 
@@ -753,6 +744,7 @@ static void h949_schedule_direct_unlock(void)
 static void trace_springboard_application_did_finish(
     id self, SEL selector, id notification)
 {
+    h954_probe_internal_setup("did-finish-enter");
     h848_stage_mark(kH848DidFinishEnter);
     line("event=h541_did_finish_enter pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
@@ -1451,6 +1443,7 @@ static id trace_ringer_control_init(id self, SEL selector,
 
 static id trace_springboard_setup_manager_init(id self, SEL selector)
 {
+    h954_probe_internal_setup("setup-manager-enter");
     line_reserved("event=h546_setup_manager_init_enter pid=%d thread=%p main=%d object=%p",
          getpid(), (void *) pthread_self(), pthread_main_np(),
          (__bridge void *) self);

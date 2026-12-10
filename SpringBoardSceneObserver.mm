@@ -505,7 +505,7 @@ static void *h947_complete_startup_sampler(void *context)
     unsigned previous = 0;
     uint64_t previousCpu = 0;
 
-    line("event=h947_complete_startup_sampler_start pid=%d tid=%llu thread_port=0x%x",
+    line_reserved("event=h947_complete_startup_sampler_start pid=%d tid=%llu thread_port=0x%x",
          getpid(), (unsigned long long)tid, thread);
     for (unsigned index = 0; index < sizeof(delays) / sizeof(delays[0]); ++index) {
         if (__atomic_load_n(&gH947CompleteStartupPhase, __ATOMIC_ACQUIRE) &
@@ -531,7 +531,7 @@ static void *h947_complete_startup_sampler(void *context)
             thread, ARM_THREAD_STATE64, (thread_state_t)&state, &stateCount);
         const uint32_t phase = __atomic_load_n(
             &gH947CompleteStartupPhase, __ATOMIC_ACQUIRE);
-        line("event=h947_complete_startup_sample pid=%d tid=%llu delay=%u phase=0x%x state_kr=0x%x state_count=%u pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx info_kr=0x%x run=%u sleep=%d suspend=%d cpu_us=%llu cpu_delta_us=%llu",
+        line_reserved("event=h947_complete_startup_sample pid=%d tid=%llu delay=%u phase=0x%x state_kr=0x%x state_count=%u pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx info_kr=0x%x run=%u sleep=%d suspend=%d cpu_us=%llu cpu_delta_us=%llu",
              getpid(), (unsigned long long)tid, delays[index], phase,
              status, (unsigned)stateCount, (unsigned long long)state.__pc,
              (unsigned long long)state.__lr, (unsigned long long)state.__sp,
@@ -552,7 +552,7 @@ static void *h947_complete_startup_sampler(void *context)
             h655_walk(delays[index], state.__pc, state.__lr, state.__fp);
         }
     }
-    line("event=h947_complete_startup_sampler_stop pid=%d tid=%llu phase=0x%x",
+    line_reserved("event=h947_complete_startup_sampler_stop pid=%d tid=%llu phase=0x%x",
          getpid(), (unsigned long long)tid,
          __atomic_load_n(&gH947CompleteStartupPhase, __ATOMIC_ACQUIRE));
     return NULL;
@@ -571,7 +571,7 @@ static void h947_start_complete_startup_sampler(void)
                        (void *)(uintptr_t)mainThread) == 0) {
         (void) pthread_detach(sampler);
     } else {
-        line("event=h947_complete_startup_sampler_start_failed pid=%d tid=%llu",
+        line_reserved("event=h947_complete_startup_sampler_start_failed pid=%d tid=%llu",
              getpid(), (unsigned long long)tid);
     }
 }
@@ -1105,7 +1105,7 @@ static void h655_frame(unsigned delay, unsigned index, uint64_t address)
     } else {
         snprintf(image, sizeof image, "unmapped");
     }
-    line("event=h655_stall_frame delay=%u i=%u addr=0x%llx image=%s",
+    line_reserved("event=h655_stall_frame delay=%u i=%u addr=0x%llx image=%s",
          delay, index, (unsigned long long)address, image);
 }
 
@@ -1133,7 +1133,7 @@ static void h655_walk(unsigned delay, uint64_t pc, uint64_t lr, uint64_t fp)
         h655_frame(delay, index++, ret);
         fp = next;
     }
-    line("event=h655_stall_walk delay=%u frames=%u stop=%s", delay, index, stop);
+    line_reserved("event=h655_stall_walk delay=%u frames=%u stop=%s", delay, index, stop);
 }
 /* H657: name the Mach call the sampled thread is sitting inside.
  *
@@ -1144,7 +1144,7 @@ static void h655_walk(unsigned delay, uint64_t pc, uint64_t lr, uint64_t fp)
  * here changes what the thread is doing. */
 static void h657_pending_ipc(unsigned delay, const arm_thread_state64_t *state)
 {
-    line("event=h657_stall_args delay=%u x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x4=0x%llx x5=0x%llx x6=0x%llx",
+    line_reserved("event=h657_stall_args delay=%u x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x4=0x%llx x5=0x%llx x6=0x%llx",
          delay,
          (unsigned long long)state->__x[0], (unsigned long long)state->__x[1],
          (unsigned long long)state->__x[2], (unsigned long long)state->__x[3],
@@ -1160,7 +1160,7 @@ static void h657_pending_ipc(unsigned delay, const arm_thread_state64_t *state)
         }
         ++read;
     }
-    line("event=h657_stall_msg delay=%u buffer=0x%llx read=%u bits=0x%x size=%u remote=0x%x local=0x%x reserved=0x%x id=%d",
+    line_reserved("event=h657_stall_msg delay=%u buffer=0x%llx read=%u bits=0x%x size=%u remote=0x%x local=0x%x reserved=0x%x id=%d",
          delay, (unsigned long long)buffer, read,
          (unsigned)(words[0] & 0xFFFFFFFFull), (unsigned)(words[0] >> 32),
          (unsigned)(words[1] & 0xFFFFFFFFull), (unsigned)(words[1] >> 32),

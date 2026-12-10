@@ -13,6 +13,7 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <mach/arm/thread_status.h>
+#include <mach/thread_info.h>
 #include <mach/thread_act.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -131,6 +132,16 @@ static bool gSetupReturnSamplerStarted;
 static bool gH853DidFinishSamplerStarted;
 static volatile int gH853DidFinishReturned;
 static volatile uint64_t gH853DidFinishMainTid;
+static bool gH947CompleteStartupSamplerStarted;
+static volatile uint32_t gH947CompleteStartupPhase;
+static volatile uint64_t gH947CompleteStartupMainTid;
+
+enum : uint32_t {
+    kH947WrapperEnter = 1u << 0,
+    kH947OriginalCallEnter = 1u << 1,
+    kH947OriginalCallReturn = 1u << 2,
+    kH947WrapperReturn = 1u << 3,
+};
 
 enum : uint32_t {
     kH848ObserverLoaded = 1u << 0,
@@ -476,6 +487,95 @@ static void h853_start_did_finish_sampler(void)
     }
 }
 
+static uint64_t h947_cpu_microseconds(const thread_basic_info_data_t &info)
+{
+    return (uint64_t)info.user_time.seconds * 1000000ull +
+           (uint64_t)info.user_time.microseconds +
+           (uint64_t)info.system_time.seconds * 1000000ull +
+           (uint64_t)info.system_time.microseconds;
+}
+
+static void *h947_complete_startup_sampler(void *context)
+{
+    const mach_port_t thread = (mach_port_t)(uintptr_t)context;
+    const uint64_t tid = __atomic_load_n(&gH947CompleteStartupMainTid,
+                                         __ATOMIC_ACQUIRE);
+    static const unsigned delays[] = { 1, 5, 15, 30, 60, 120, 300, 600 };
+    static const unsigned stack_delays[] = { 5, 30, 120, 300, 600 };
+    unsigned previous = 0;
+    uint64_t previousCpu = 0;
+
+    line("event=h947_complete_startup_sampler_start pid=%d tid=%llu thread_port=0x%x",
+         getpid(), (unsigned long long)tid, thread);
+    for (unsigned index = 0; index < sizeof(delays) / sizeof(delays[0]); ++index) {
+        if (__atomic_load_n(&gH947CompleteStartupPhase, __ATOMIC_ACQUIRE) &
+            kH947WrapperReturn) break;
+        usleep((useconds_t)(delays[index] - previous) * 1000000);
+        previous = delays[index];
+        if (__atomic_load_n(&gH947CompleteStartupPhase, __ATOMIC_ACQUIRE) &
+            kH947WrapperReturn) break;
+
+        thread_basic_info_data_t basic = {};
+        mach_msg_type_number_t basicCount = THREAD_BASIC_INFO_COUNT;
+        const kern_return_t infoStatus = thread_info(
+            thread, THREAD_BASIC_INFO, (thread_info_t)&basic, &basicCount);
+        const uint64_t cpu = infoStatus == KERN_SUCCESS
+            ? h947_cpu_microseconds(basic) : 0;
+        const uint64_t cpuDelta = infoStatus == KERN_SUCCESS && cpu >= previousCpu
+            ? cpu - previousCpu : 0;
+        if (infoStatus == KERN_SUCCESS) previousCpu = cpu;
+
+        arm_thread_state64_t state = {};
+        mach_msg_type_number_t stateCount = ARM_THREAD_STATE64_COUNT;
+        const kern_return_t status = thread_get_state(
+            thread, ARM_THREAD_STATE64, (thread_state_t)&state, &stateCount);
+        const uint32_t phase = __atomic_load_n(
+            &gH947CompleteStartupPhase, __ATOMIC_ACQUIRE);
+        line("event=h947_complete_startup_sample pid=%d tid=%llu delay=%u phase=0x%x state_kr=0x%x state_count=%u pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx info_kr=0x%x run=%u sleep=%d suspend=%d cpu_us=%llu cpu_delta_us=%llu",
+             getpid(), (unsigned long long)tid, delays[index], phase,
+             status, (unsigned)stateCount, (unsigned long long)state.__pc,
+             (unsigned long long)state.__lr, (unsigned long long)state.__sp,
+             (unsigned long long)state.__fp, infoStatus,
+             (unsigned)basic.run_state, basic.sleep_time, basic.suspend_count,
+             (unsigned long long)cpu, (unsigned long long)cpuDelta);
+        if (status != KERN_SUCCESS) continue;
+
+        bool wantStack = false;
+        for (unsigned stack = 0; stack < sizeof(stack_delays) / sizeof(stack_delays[0]); ++stack) {
+            if (delays[index] == stack_delays[stack]) {
+                wantStack = true;
+                break;
+            }
+        }
+        if (wantStack) {
+            h657_pending_ipc(delays[index], &state);
+            h655_walk(delays[index], state.__pc, state.__lr, state.__fp);
+        }
+    }
+    line("event=h947_complete_startup_sampler_stop pid=%d tid=%llu phase=0x%x",
+         getpid(), (unsigned long long)tid,
+         __atomic_load_n(&gH947CompleteStartupPhase, __ATOMIC_ACQUIRE));
+    return NULL;
+}
+
+static void h947_start_complete_startup_sampler(void)
+{
+    if (gH947CompleteStartupSamplerStarted) return;
+    gH947CompleteStartupSamplerStarted = true;
+    uint64_t tid = 0;
+    (void) pthread_threadid_np(NULL, &tid);
+    __atomic_store_n(&gH947CompleteStartupMainTid, tid, __ATOMIC_RELEASE);
+    const mach_port_t mainThread = pthread_mach_thread_np(pthread_self());
+    pthread_t sampler;
+    if (pthread_create(&sampler, NULL, h947_complete_startup_sampler,
+                       (void *)(uintptr_t)mainThread) == 0) {
+        (void) pthread_detach(sampler);
+    } else {
+        line("event=h947_complete_startup_sampler_start_failed pid=%d tid=%llu",
+             getpid(), (unsigned long long)tid);
+    }
+}
+
 static void trace_springboard_application_did_finish(
     id self, SEL selector, id notification)
 {
@@ -593,6 +693,8 @@ static void h704_patch_block(id result, const char *cls)
  * NATIVE_TRAP_BLOCK line at the fault can be paired by object pointer. */
 static id trace_springboard_complete_startup(id self, SEL selector, id scene)
 {
+    __atomic_fetch_or(&gH947CompleteStartupPhase, kH947WrapperEnter,
+                      __ATOMIC_RELEASE);
     h848_stage_mark(kH848CompleteStartupEnter);
     rearm_exception_reporters("complete-startup-enter");
     line("event=h557_complete_startup_enter pid=%d thread=%p main=%d scene=%p",
@@ -600,6 +702,9 @@ static id trace_springboard_complete_startup(id self, SEL selector, id scene)
          (__bridge void *) scene);
     id result = nil;
     int h704_caught = 0;
+    h947_start_complete_startup_sampler();
+    __atomic_fetch_or(&gH947CompleteStartupPhase, kH947OriginalCallEnter,
+                      __ATOMIC_RELEASE);
     @try {
         result = ((id (*)(id, SEL, id)) gSpringBoardCompleteStartupOriginal)(
             self, selector, scene);
@@ -614,6 +719,8 @@ static id trace_springboard_complete_startup(id self, SEL selector, id scene)
         h704_caught = 1;
         result = nil;
     }
+    __atomic_fetch_or(&gH947CompleteStartupPhase, kH947OriginalCallReturn,
+                      __ATOMIC_RELEASE);
     uintptr_t h700_words[3] = { 0, 0, 0 };
     const char *h700_class = "-";
     if (result) {
@@ -631,6 +738,8 @@ static id trace_springboard_complete_startup(id self, SEL selector, id scene)
          (unsigned long)h700_words[2], h704_caught);
     h704_patch_block(result, h700_class);
     h848_stage_mark(kH848CompleteStartupReturn);
+    __atomic_fetch_or(&gH947CompleteStartupPhase, kH947WrapperReturn,
+                      __ATOMIC_RELEASE);
     return result;
 }
 

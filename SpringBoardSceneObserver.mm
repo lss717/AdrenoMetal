@@ -145,6 +145,14 @@ static volatile uint32_t gH958DlStatus;
 static volatile uint32_t gH958ImageHash;
 static volatile uint32_t gH958SymbolHash;
 static volatile uint32_t gH958SymbolOffset;
+static volatile uint32_t gH959Options;
+static volatile uint32_t gH959RecvName;
+static volatile uint32_t gH959SendName;
+static volatile uint32_t gH959MsgBits;
+static volatile uint32_t gH959RemotePort;
+static volatile uint32_t gH959LocalPort;
+static volatile uint32_t gH959MsgId;
+static volatile uint32_t gH959RecvSize;
 static volatile int gH949DirectUnlockStarted;
 static volatile int gH949DirectUnlockIssued;
 static volatile int gH949DirectUnlockManagerSeen;
@@ -368,6 +376,15 @@ static uint32_t h958_hash_text(const char *text)
     return hash;
 }
 
+static bool h959_read_word(uint64_t address, uint64_t *word)
+{
+    vm_size_t moved = 0;
+    const kern_return_t status = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)address, sizeof(uint64_t),
+        (vm_address_t)word, &moved);
+    return status == KERN_SUCCESS && moved == sizeof(uint64_t);
+}
+
 static void *h848_stage_worker(void *context __unused)
 {
     char thread_name[64];
@@ -376,16 +393,18 @@ static void *h848_stage_worker(void *context __unused)
     for (;;) {
         const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
         snprintf(thread_name, sizeof thread_name,
-                 "H848S-%08x-P%x-S%x-N%x-R%x-D%x-%08x-%08x-%x",
+                 "H848S-%08x-P%xN%x-O%x-R%x-S%x-H%x-%x/%x/%x/%x",
                  stage,
                  __atomic_load_n(&gH947CompleteStartupPhase, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH947SamplerStartState, __ATOMIC_ACQUIRE),
                  __atomic_load_n(&gH947SampleCount, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH947SampleRunState, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH958DlStatus, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH958ImageHash, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH958SymbolHash, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH958SymbolOffset, __ATOMIC_ACQUIRE));
+                 __atomic_load_n(&gH959Options, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH959RecvName, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH959SendName, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH959MsgBits, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH959RemotePort, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH959LocalPort, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH959MsgId, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH959RecvSize, __ATOMIC_ACQUIRE));
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -600,6 +619,23 @@ static void *h947_complete_startup_sampler(void *context)
             __atomic_store_n(&gH958ImageHash, imageHash, __ATOMIC_RELEASE);
             __atomic_store_n(&gH958SymbolHash, symbolHash, __ATOMIC_RELEASE);
             __atomic_store_n(&gH958SymbolOffset, symbolOffset, __ATOMIC_RELEASE);
+            const uint64_t buffer = state.__x[0] & 0x0000FFFFFFFFFFFFull;
+            uint64_t words[3] = {};
+            unsigned read = 0;
+            for (unsigned slot = 0; slot < 3; ++slot) {
+                if (!h959_read_word(buffer + slot * sizeof(uint64_t), &words[slot])) break;
+                ++read;
+            }
+            __atomic_store_n(&gH959Options, (uint32_t)state.__x[3], __ATOMIC_RELEASE);
+            __atomic_store_n(&gH959RecvName, (uint32_t)state.__x[4], __ATOMIC_RELEASE);
+            __atomic_store_n(&gH959SendName, (uint32_t)state.__x[6], __ATOMIC_RELEASE);
+            __atomic_store_n(&gH959RecvSize, (uint32_t)state.__x[2], __ATOMIC_RELEASE);
+            if (read == 3) {
+                __atomic_store_n(&gH959MsgBits, (uint32_t)words[0], __ATOMIC_RELEASE);
+                __atomic_store_n(&gH959RemotePort, (uint32_t)words[1], __ATOMIC_RELEASE);
+                __atomic_store_n(&gH959LocalPort, (uint32_t)(words[1] >> 32), __ATOMIC_RELEASE);
+                __atomic_store_n(&gH959MsgId, (uint32_t)(words[2] >> 32), __ATOMIC_RELEASE);
+            }
         }
         __atomic_store_n(&gH947SampleCount, index + 1, __ATOMIC_RELEASE);
         const uint32_t phase = __atomic_load_n(

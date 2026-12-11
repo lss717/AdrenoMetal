@@ -166,6 +166,7 @@ static volatile int32_t gH962SentinelErrno;
 static volatile uint32_t gH962ActivationCount;
 static volatile int32_t gH962ActivationBefore;
 static volatile int32_t gH962ActivationAfter;
+static volatile uint32_t gH964SoftwareUIPolicy;
 static ptrdiff_t gH962LockdownStateOffset = -1;
 static IMP gH962SetupReasonOriginal;
 static IMP gH962LockdownActivationOriginal;
@@ -412,6 +413,27 @@ static uint32_t h958_hash_text(const char *text)
         hash *= 16777619u;
     }
     return hash;
+}
+
+/* H964: there is no IOGPU consumer on this target, so BackBoard UI can
+ * enter its software renderer. Hakios marks the vibrant-effect view disabled
+ * for that exact case; otherwise material-backed controls publish only their
+ * flat placeholder surface. Set the value in SpringBoard's own preference
+ * domain before its window tree is built. */
+static void h964_apply_software_ui_policy(void)
+{
+    CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"),
+        kCFBooleanTrue, kCFPreferencesCurrentApplication);
+    const Boolean currentSynced = CFPreferencesAppSynchronize(
+        kCFPreferencesCurrentApplication);
+    const Boolean value = CFPreferencesGetAppBooleanValue(
+        CFSTR("BSUIVibrancyEffectViewDisabled"),
+        kCFPreferencesCurrentApplication, NULL);
+    if (value) {
+        __atomic_fetch_or(&gH964SoftwareUIPolicy, 1u, __ATOMIC_RELEASE);
+    }
+    line_reserved("event=h964_software_ui_policy vibrancy_disabled=%d synchronized=%d domain=current-app pid=%d",
+        value ? 1 : 0, currentSynced ? 1 : 0, getpid());
 }
 
 static void *h848_stage_worker(void *context __unused)
@@ -4770,6 +4792,7 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
              process ? process : "?", getpid());
         return;
     }
+    h964_apply_software_ui_policy();
     h848_start_stage_worker();
     h858_constructor_trace(kH858StepConstructorEnterLine, 1);
     line("event=h513_constructor_enter process=%s pid=%d",

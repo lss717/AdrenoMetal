@@ -1611,19 +1611,22 @@ static id trace_ringer_control_init(id self, SEL selector,
     return control;
 }
 
-static void trace_springboard_setup_required_reason(
-    id self, SEL selector, NSInteger requestedReason)
+static BOOL trace_springboard_setup_required_reason(
+    id self, SEL selector, NSUInteger requestedReason)
 {
     const uint32_t count = __atomic_add_fetch(&gH962ReasonCount, 1, __ATOMIC_RELAXED);
     __atomic_fetch_or(&gH962HookMask, kH962ReasonCalled, __ATOMIC_RELEASE);
     if (count <= 8 || (count & 31) == 0) {
-        line_reserved("event=h962_setup_reason count=%u requested=%ld forced=0 pid=%d",
-            count, (long)requestedReason, getpid());
+        line_reserved("event=h962_setup_reason count=%u requested=%lu forced=0 pid=%d",
+            count, (unsigned long)requestedReason, getpid());
     }
+    BOOL result = NO;
     if (gH962SetupReasonOriginal) {
-        ((void (*)(id, SEL, NSInteger))gH962SetupReasonOriginal)(self, selector, 0);
+        result = ((BOOL (*)(id, SEL, NSUInteger))gH962SetupReasonOriginal)(
+            self, selector, 0);
     }
     h962_ensure_setup_sentinel("setup-reason-return");
+    return result;
 }
 
 static void trace_lockdown_setup_activation_state(id self, SEL selector)
@@ -3862,16 +3865,16 @@ static bool h962_void_self_type(const char *encoding)
     return true;
 }
 
-static bool h962_void_self_integer_type(const char *encoding)
+static bool h962_setup_reason_type(const char *encoding)
 {
-    if (!encoding || encoding[0] != 'v') return false;
+    if (!encoding || (encoding[0] != 'B' && encoding[0] != 'c')) return false;
     const char *self = strchr(encoding, '@');
     if (!self) return false;
     const char *selector = strchr(self, ':');
     if (!selector) return false;
     const char *cursor = selector + 1;
     while (*cursor >= '0' && *cursor <= '9') ++cursor;
-    if (*cursor != 'q' && *cursor != 'l' && *cursor != 'i') return false;
+    if (*cursor != 'Q' && *cursor != 'q' && *cursor != 'L' && *cursor != 'l') return false;
     ++cursor;
     while (*cursor >= '0' && *cursor <= '9') ++cursor;
     return *cursor == '\0';
@@ -3900,12 +3903,12 @@ static void h962_install_setup_policy_hooks(void)
         const char *setupEncoding = setupMethod ? method_getTypeEncoding(setupMethod) : NULL;
         if (setupMethod) {
             __atomic_fetch_or(&gH962HookMask, kH962SetupMethod, __ATOMIC_RELEASE);
-            if (h962_void_self_integer_type(setupEncoding)) {
+            if (h962_setup_reason_type(setupEncoding)) {
                 __atomic_fetch_or(&gH962HookMask, kH962SetupEncoding, __ATOMIC_RELEASE);
                 if (!gH962SetupReasonHooked) {
                     gH962SetupReasonHooked = h962_install_checked_instance_hook(
                         setupManager, "_setSetupRequiredReason:",
-                        h962_void_self_integer_type,
+                        h962_setup_reason_type,
                         (IMP) trace_springboard_setup_required_reason,
                         &gH962SetupReasonOriginal);
                     if (gH962SetupReasonHooked) {
@@ -3918,7 +3921,7 @@ static void h962_install_setup_policy_hooks(void)
             line_reserved("event=h962_setup_hook class=%d method=%d encoding=%s accepted=%d installed=%d",
                 setupManager ? 1 : 0, setupMethod ? 1 : 0,
                 setupEncoding ? setupEncoding : "-",
-                setupEncoding && h962_void_self_integer_type(setupEncoding) ? 1 : 0,
+                setupEncoding && h962_setup_reason_type(setupEncoding) ? 1 : 0,
                 gH962SetupReasonHooked ? 1 : 0);
         }
     }

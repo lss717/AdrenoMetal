@@ -135,6 +135,12 @@ static volatile uint64_t gH853DidFinishMainTid;
 static bool gH947CompleteStartupSamplerStarted;
 static volatile uint32_t gH947CompleteStartupPhase;
 static volatile uint64_t gH947CompleteStartupMainTid;
+static volatile uint32_t gH947SamplerStartState;
+static volatile uint32_t gH947SampleCount;
+static volatile uint32_t gH947SampleStateStatus;
+static volatile uint32_t gH947SampleRunState;
+static volatile uint64_t gH947SamplePc;
+static volatile uint64_t gH947SampleLr;
 static volatile int gH949DirectUnlockStarted;
 static volatile int gH949DirectUnlockIssued;
 static volatile int gH949DirectUnlockManagerSeen;
@@ -351,29 +357,21 @@ static void *h848_stage_worker(void *context __unused)
 {
     char thread_name[64];
     static_assert(sizeof(thread_name) >= 64,
-            "H890 thread name must hold stages plus bounded text-walk counts");
+            "H957 thread name must hold stage and bounded H947 sample state");
     for (;;) {
         const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
         const uint32_t constructor_trace =
             __atomic_load_n(&gH858ConstructorTrace, __ATOMIC_ACQUIRE);
-        const uint32_t text_trace =
-            __atomic_load_n(&gH883TextTrace, __ATOMIC_ACQUIRE);
         snprintf(thread_name, sizeof thread_name,
-                 "H848S-%08x-C%02u%u-U%04x-T%04x-D%x/%x/%x/%x/%x/%x/%x/%x/%x/%x",
+                 "H848S-%08x-C%02u%u-P%x-S%x-N%x-K%x-R%x-%08x-%08x",
                  stage, constructor_trace >> 2, constructor_trace & 3U,
-                 __atomic_load_n(&gH877UIEventMask, __ATOMIC_ACQUIRE),
-                 text_trace & 0xffffU,
-                 __atomic_load_n(&gH890WindowsSeen, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH890ViewsSeen, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH890LayersSeen, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH890TextCandidates, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH890TextNonEmpty, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH890TextVisible, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH890TextWithContents, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH890TextPositiveBounds, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH890TextClassMask, __ATOMIC_RELAXED),
-                 __atomic_load_n(&gH900TextPaintedCandidates, __ATOMIC_RELAXED) |
-                 (__atomic_load_n(&gH950DirectUnlockState, __ATOMIC_ACQUIRE) << 16));
+                 __atomic_load_n(&gH947CompleteStartupPhase, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH947SamplerStartState, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH947SampleCount, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH947SampleStateStatus, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH947SampleRunState, __ATOMIC_ACQUIRE),
+                 (uint32_t)__atomic_load_n(&gH947SamplePc, __ATOMIC_ACQUIRE),
+                 (uint32_t)__atomic_load_n(&gH947SampleLr, __ATOMIC_ACQUIRE));
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -560,6 +558,16 @@ static void *h947_complete_startup_sampler(void *context)
         mach_msg_type_number_t stateCount = ARM_THREAD_STATE64_COUNT;
         const kern_return_t status = thread_get_state(
             thread, ARM_THREAD_STATE64, (thread_state_t)&state, &stateCount);
+        __atomic_store_n(&gH947SampleStateStatus, (uint32_t)status,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&gH947SampleRunState,
+                         infoStatus == KERN_SUCCESS ? (uint32_t)basic.run_state : 0xffU,
+                         __ATOMIC_RELEASE);
+        if (status == KERN_SUCCESS) {
+            __atomic_store_n(&gH947SamplePc, state.__pc, __ATOMIC_RELEASE);
+            __atomic_store_n(&gH947SampleLr, state.__lr, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&gH947SampleCount, index + 1, __ATOMIC_RELEASE);
         const uint32_t phase = __atomic_load_n(
             &gH947CompleteStartupPhase, __ATOMIC_ACQUIRE);
         line_reserved("event=h947_complete_startup_sample pid=%d tid=%llu delay=%u phase=0x%x state_kr=0x%x state_count=%u pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx info_kr=0x%x run=%u sleep=%d suspend=%d cpu_us=%llu cpu_delta_us=%llu",
@@ -593,6 +601,7 @@ static void h947_start_complete_startup_sampler(void)
 {
     if (gH947CompleteStartupSamplerStarted) return;
     gH947CompleteStartupSamplerStarted = true;
+    __atomic_store_n(&gH947SamplerStartState, 1U, __ATOMIC_RELEASE);
     uint64_t tid = 0;
     (void) pthread_threadid_np(NULL, &tid);
     __atomic_store_n(&gH947CompleteStartupMainTid, tid, __ATOMIC_RELEASE);
@@ -600,8 +609,10 @@ static void h947_start_complete_startup_sampler(void)
     pthread_t sampler;
     if (pthread_create(&sampler, NULL, h947_complete_startup_sampler,
                        (void *)(uintptr_t)mainThread) == 0) {
+        __atomic_store_n(&gH947SamplerStartState, 2U, __ATOMIC_RELEASE);
         (void) pthread_detach(sampler);
     } else {
+        __atomic_store_n(&gH947SamplerStartState, 3U, __ATOMIC_RELEASE);
         line_reserved("event=h947_complete_startup_sampler_start_failed pid=%d tid=%llu",
              getpid(), (unsigned long long)tid);
     }

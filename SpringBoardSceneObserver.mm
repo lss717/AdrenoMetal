@@ -956,7 +956,8 @@ H704_STUB(0)
 H704_STUB(1)
 H704_STUB(2)
 H704_STUB(3)
-static void h704_patch_block(id result, const char *cls)
+static void __attribute__((unused)) h704_patch_block(
+    id result, const char *cls)
 {
     if (!result || h704_slot_next >= 4) return;
     if (!cls || !strstr(cls, "Block")) return;
@@ -3528,7 +3529,8 @@ static void trace_layer_did_commit(id self, SEL selector, id layer)
  * +flush and +commit are real selectors in this build, so both are hooked and counted here.
  * A local positive control calls +flush once right after installation: without it, a count of
  * zero would be indeterminate rather than evidence. */
-static void trace_transaction_flush_public(id self, SEL selector)
+static void __attribute__((unused)) trace_transaction_flush_public(
+    id self, SEL selector)
 {
     ++gTxFlushCount;
     h848_stage_mark(kH884TxFlush);
@@ -3542,14 +3544,16 @@ static void trace_transaction_flush_public(id self, SEL selector)
     ((void (*)(id, SEL)) gTransactionFlushPublicOriginal)(self, selector);
 }
 
-static void trace_transaction_commit_public(id self, SEL selector)
+static void __attribute__((unused)) trace_transaction_commit_public(
+    id self, SEL selector)
 {
     ++gTxCommitCount;
     ((void (*)(id, SEL)) gTransactionCommitPublicOriginal)(self, selector);
 }
 
 
-static void trace_transaction_flush(id self, SEL selector)
+static void __attribute__((unused)) trace_transaction_flush(
+    id self, SEL selector)
 {
     ((void (*)(id, SEL)) gTransactionFlushAsRunLoopObserver)(self, selector);
     h848_stage_mark(kH884TxFlush);

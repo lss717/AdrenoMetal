@@ -141,6 +141,10 @@ static volatile uint32_t gH947SampleStateStatus;
 static volatile uint32_t gH947SampleRunState;
 static volatile uint64_t gH947SamplePc;
 static volatile uint64_t gH947SampleLr;
+static volatile uint32_t gH958DlStatus;
+static volatile uint32_t gH958ImageHash;
+static volatile uint32_t gH958SymbolHash;
+static volatile uint32_t gH958SymbolOffset;
 static volatile int gH949DirectUnlockStarted;
 static volatile int gH949DirectUnlockIssued;
 static volatile int gH949DirectUnlockManagerSeen;
@@ -353,6 +357,17 @@ static bool h848_set_shell_activate_depth(unsigned depth)
                                (void *)(uintptr_t)depth) == 0;
 }
 
+static uint32_t h958_hash_text(const char *text)
+{
+    uint32_t hash = 2166136261u;
+    if (!text) return 0;
+    while (*text) {
+        hash ^= (uint8_t)*text++;
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
 static void *h848_stage_worker(void *context __unused)
 {
     char thread_name[64];
@@ -363,15 +378,16 @@ static void *h848_stage_worker(void *context __unused)
         const uint32_t constructor_trace =
             __atomic_load_n(&gH858ConstructorTrace, __ATOMIC_ACQUIRE);
         snprintf(thread_name, sizeof thread_name,
-                 "H848S-%08x-C%02u%u-P%x-S%x-N%x-K%x-R%x-%08x-%08x",
-                 stage, constructor_trace >> 2, constructor_trace & 3U,
+                 "H848S-%08x-P%x-S%x-N%x-R%x-D%x-%08x-%08x-%x",
+                 stage,
                  __atomic_load_n(&gH947CompleteStartupPhase, __ATOMIC_ACQUIRE),
                  __atomic_load_n(&gH947SamplerStartState, __ATOMIC_ACQUIRE),
                  __atomic_load_n(&gH947SampleCount, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH947SampleStateStatus, __ATOMIC_ACQUIRE),
                  __atomic_load_n(&gH947SampleRunState, __ATOMIC_ACQUIRE),
-                 (uint32_t)__atomic_load_n(&gH947SamplePc, __ATOMIC_ACQUIRE),
-                 (uint32_t)__atomic_load_n(&gH947SampleLr, __ATOMIC_ACQUIRE));
+                 __atomic_load_n(&gH958DlStatus, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH958ImageHash, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH958SymbolHash, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH958SymbolOffset, __ATOMIC_ACQUIRE));
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -566,6 +582,26 @@ static void *h947_complete_startup_sampler(void *context)
         if (status == KERN_SUCCESS) {
             __atomic_store_n(&gH947SamplePc, state.__pc, __ATOMIC_RELEASE);
             __atomic_store_n(&gH947SampleLr, state.__lr, __ATOMIC_RELEASE);
+            Dl_info image = {};
+            const int resolved = dladdr((const void *)(uintptr_t)state.__pc, &image);
+            uint32_t dlStatus = resolved ? 1U : 0U;
+            uint32_t imageHash = 0, symbolHash = 0, symbolOffset = 0;
+            if (resolved) {
+                imageHash = h958_hash_text(image.dli_fname);
+                if (image.dli_sname) {
+                    dlStatus |= 2U;
+                    symbolHash = h958_hash_text(image.dli_sname);
+                    symbolOffset = (uint32_t)(state.__pc -
+                        (uintptr_t)image.dli_saddr);
+                } else if (image.dli_fbase) {
+                    symbolOffset = (uint32_t)(state.__pc -
+                        (uintptr_t)image.dli_fbase);
+                }
+            }
+            __atomic_store_n(&gH958DlStatus, dlStatus, __ATOMIC_RELEASE);
+            __atomic_store_n(&gH958ImageHash, imageHash, __ATOMIC_RELEASE);
+            __atomic_store_n(&gH958SymbolHash, symbolHash, __ATOMIC_RELEASE);
+            __atomic_store_n(&gH958SymbolOffset, symbolOffset, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&gH947SampleCount, index + 1, __ATOMIC_RELEASE);
         const uint32_t phase = __atomic_load_n(

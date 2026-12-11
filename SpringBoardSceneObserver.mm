@@ -375,8 +375,6 @@ static void *h848_stage_worker(void *context __unused)
             "H957 thread name must hold stage and bounded H947 sample state");
     for (;;) {
         const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
-        const uint32_t constructor_trace =
-            __atomic_load_n(&gH858ConstructorTrace, __ATOMIC_ACQUIRE);
         snprintf(thread_name, sizeof thread_name,
                  "H848S-%08x-P%x-S%x-N%x-R%x-D%x-%08x-%08x-%x",
                  stage,

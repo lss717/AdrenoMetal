@@ -153,6 +153,11 @@ static volatile uint32_t gH960MsgId;
 static volatile uint32_t gH960RecvName;
 static volatile uint32_t gH960RecvSize;
 static volatile uint32_t gH960Timeout;
+static volatile uint32_t gH961FrameAImageHash;
+static volatile uint32_t gH961FrameAOffset;
+static volatile uint32_t gH961FrameBImageHash;
+static volatile uint32_t gH961FrameBOffset;
+static void h961_capture_callers(uint64_t fp);
 static volatile int gH949DirectUnlockStarted;
 static volatile int gH949DirectUnlockIssued;
 static volatile int gH949DirectUnlockManagerSeen;
@@ -384,18 +389,14 @@ static void *h848_stage_worker(void *context __unused)
     for (;;) {
         const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
         snprintf(thread_name, sizeof thread_name,
-                 "H848S-%08x-P%xN%x-O%x-B%x-R%x-L%x-I%x-Q%x-Z%x-T%x",
+                 "H848S-%08x-P%xN%x-F%08x.%x-G%08x.%x",
                  stage,
                  __atomic_load_n(&gH947CompleteStartupPhase, __ATOMIC_ACQUIRE),
                  __atomic_load_n(&gH947SampleCount, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH960Options, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH960MsgBits, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH960RemotePort, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH960LocalPort, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH960MsgId, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH960RecvName, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH960RecvSize, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH960Timeout, __ATOMIC_ACQUIRE));
+                 __atomic_load_n(&gH961FrameAImageHash, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH961FrameAOffset, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH961FrameBImageHash, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH961FrameBOffset, __ATOMIC_ACQUIRE));
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -618,6 +619,7 @@ static void *h947_complete_startup_sampler(void *context)
             __atomic_store_n(&gH960RecvName, (uint32_t)(state.__x[5] >> 32), __ATOMIC_RELEASE);
             __atomic_store_n(&gH960RecvSize, (uint32_t)state.__x[6], __ATOMIC_RELEASE);
             __atomic_store_n(&gH960Timeout, (uint32_t)state.__x[7], __ATOMIC_RELEASE);
+            h961_capture_callers(state.__fp);
         }
         __atomic_store_n(&gH947SampleCount, index + 1, __ATOMIC_RELEASE);
         const uint32_t phase = __atomic_load_n(
@@ -1314,6 +1316,48 @@ static BOOL trace_mc_should_show_cloud_configuration_ui(id self, SEL selector)
  * Stack words are read through vm_read_overwrite so a bad pointer returns an error here
  * instead of faulting the process being observed. */
 static const uint64_t kH655PointerMask = 0x0000FFFFFFFFFFFFull;
+static bool h655_read_word(uint64_t address, uint64_t *word);
+
+static void h961_store_frame(uint64_t address,
+    volatile uint32_t *image_hash, volatile uint32_t *image_offset)
+{
+    address &= kH655PointerMask;
+    Dl_info info = {};
+    uint32_t hash = 0;
+    uint32_t offset = (uint32_t)address;
+    if (address && dladdr((const void *)(uintptr_t)address, &info) &&
+        info.dli_fname && info.dli_fbase) {
+        hash = h958_hash_text(info.dli_fname);
+        offset = (uint32_t)(address - (uint64_t)(uintptr_t)info.dli_fbase);
+    }
+    __atomic_store_n(image_hash, hash, __ATOMIC_RELEASE);
+    __atomic_store_n(image_offset, offset, __ATOMIC_RELEASE);
+}
+
+/* H961 exposes the two callers above mach_msg2_trap through the already-safe
+ * stage thread name. H960 proved the reserved h655 lines are lost in this boot's
+ * console budget, while the thread-name channel remains visible. */
+static void h961_capture_callers(uint64_t fp)
+{
+    uint64_t next = 0;
+    uint64_t first = 0;
+    uint64_t second = 0;
+    fp &= kH655PointerMask;
+    if (!fp || (fp & 0x7) || !h655_read_word(fp, &next) ||
+        !h655_read_word(fp + 8, &first)) {
+        h961_store_frame(0, &gH961FrameAImageHash, &gH961FrameAOffset);
+        h961_store_frame(0, &gH961FrameBImageHash, &gH961FrameBOffset);
+        return;
+    }
+    h961_store_frame(first, &gH961FrameAImageHash, &gH961FrameAOffset);
+    next &= kH655PointerMask;
+    if (!next || (next & 0x7) || next <= fp || next - fp > 0x4000 ||
+        !h655_read_word(next + 8, &second)) {
+        h961_store_frame(0, &gH961FrameBImageHash, &gH961FrameBOffset);
+        return;
+    }
+    h961_store_frame(second, &gH961FrameBImageHash, &gH961FrameBOffset);
+}
 
 static bool h655_read_word(uint64_t address, uint64_t *word)
 {

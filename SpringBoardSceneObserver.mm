@@ -54,6 +54,9 @@ static io_connect_t gConnection;
 static uint32_t gSelector;
 static unsigned gBudget = 1024;
 static int gConsole = -2;
+static int gAcceleratorUnavailable;
+static constexpr bool kH966LegacyDiagnosticHooks = false;
+static constexpr bool kH966DeepSnapshots = false;
 static unsigned gViewBudget;
 static unsigned gLayerBudget;
 static uint32_t gHostContextIds[8];
@@ -166,7 +169,6 @@ static volatile int32_t gH962SentinelErrno;
 static volatile uint32_t gH962ActivationCount;
 static volatile int32_t gH962ActivationBefore;
 static volatile int32_t gH962ActivationAfter;
-static volatile uint32_t gH964SoftwareUIPolicy;
 static ptrdiff_t gH962LockdownStateOffset = -1;
 static IMP gH962SetupReasonOriginal;
 static IMP gH962LockdownActivationOriginal;
@@ -313,7 +315,6 @@ static void trace_cxx_terminate();
 static void trace_application_send_event(id self, SEL selector, id event);
 static void trace_window_send_event(id self, SEL selector, id event);
 static void rearm_exception_reporters(const char *site);
-static void h685_f_sync_calibration(void);
 static void schedule_application_scene_probe(unsigned tick);
 static void log_application_scene_state(const char *phase);
 static void snapshot_windows(const char *scope, id owner, unsigned sample);
@@ -413,27 +414,6 @@ static uint32_t h958_hash_text(const char *text)
         hash *= 16777619u;
     }
     return hash;
-}
-
-/* H964: there is no IOGPU consumer on this target, so BackBoard UI can
- * enter its software renderer. Hakios marks the vibrant-effect view disabled
- * for that exact case; otherwise material-backed controls publish only their
- * flat placeholder surface. Set the value in SpringBoard's own preference
- * domain before its window tree is built. */
-static void h964_apply_software_ui_policy(void)
-{
-    CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"),
-        kCFBooleanTrue, kCFPreferencesCurrentApplication);
-    const Boolean currentSynced = CFPreferencesAppSynchronize(
-        kCFPreferencesCurrentApplication);
-    const Boolean value = CFPreferencesGetAppBooleanValue(
-        CFSTR("BSUIVibrancyEffectViewDisabled"),
-        kCFPreferencesCurrentApplication, NULL);
-    if (value) {
-        __atomic_fetch_or(&gH964SoftwareUIPolicy, 1u, __ATOMIC_RELEASE);
-    }
-    line_reserved("event=h964_software_ui_policy vibrancy_disabled=%d synchronized=%d domain=current-app pid=%d",
-        value ? 1 : 0, currentSynced ? 1 : 0, getpid());
 }
 
 static void *h848_stage_worker(void *context __unused)
@@ -896,10 +876,6 @@ static void trace_springboard_application_did_finish(
     h848_stage_mark(kH848DidFinishEnter);
     line("event=h541_did_finish_enter pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
-    h848_stage_mark(kH852CalibrationEnter);
-    h685_f_sync_calibration();
-    h848_stage_mark(kH852CalibrationReturn);
-    line("event=h685_f_returned pid=%d", getpid());
     h848_stage_mark(kH852OriginalDidFinishEnter);
     h853_start_did_finish_sampler();
     ((void (*)(id, SEL, id)) gSpringBoardApplicationDidFinishLaunching)(
@@ -909,12 +885,14 @@ static void trace_springboard_application_did_finish(
     h848_stage_mark(kH848DidFinishReturn);
     line("event=h541_did_finish_return pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
-    line("event=h685_f_done pid=%d ran=%d", getpid(), 1);
     gDidFinishReturned = true;
     h962_ensure_setup_sentinel("did-finish-return");
-    schedule_application_scene_probe(0);
-    log_application_scene_state("h542_after_did_finish");
+    if constexpr (kH966DeepSnapshots) {
+        schedule_application_scene_probe(0);
+        log_application_scene_state("h542_after_did_finish");
+    }
 
+    if constexpr (kH966DeepSnapshots) {
     if (!gPostDidFinishSnapshotStarted) {
         gPostDidFinishSnapshotStarted = true;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC),
@@ -935,6 +913,7 @@ static void trace_springboard_application_did_finish(
             h962_ensure_setup_sentinel("post-did-finish-5s");
             line("event=h556_post_did_finish_snapshot_exit pid=%d", getpid());
         });
+    }
     }
 }
 
@@ -1037,22 +1016,14 @@ static id trace_springboard_complete_startup(id self, SEL selector, id scene)
     }
     __atomic_fetch_or(&gH947CompleteStartupPhase, kH947OriginalCallReturn,
                       __ATOMIC_RELEASE);
-    uintptr_t h700_words[3] = { 0, 0, 0 };
     const char *h700_class = "-";
     if (result) {
-        volatile const uintptr_t *h700_w = (volatile const uintptr_t *)(__bridge const void *) result;
-        h700_words[0] = h700_w[0];
-        h700_words[1] = h700_w[1];
-        h700_words[2] = h700_w[2];
         h700_class = class_name_or_nil(result);
     }
     rearm_exception_reporters("complete-startup-return");
-    line("event=h700_return_snapshot pid=%d main=%d result=%p rcls=%.40s "
-         "isa=0x%lx w8=0x%lx invoke=0x%lx caught=%d",
+    line("event=h700_return_snapshot pid=%d main=%d result=%p rcls=%.40s caught=%d block_patch=0",
          getpid(), pthread_main_np(), (__bridge void *) result, h700_class,
-         (unsigned long)h700_words[0], (unsigned long)h700_words[1],
-         (unsigned long)h700_words[2], h704_caught);
-    h704_patch_block(result, h700_class);
+         h704_caught);
     h848_stage_mark(kH848CompleteStartupReturn);
     __atomic_fetch_or(&gH947CompleteStartupPhase, kH947WrapperReturn,
                       __ATOMIC_RELEASE);
@@ -1284,62 +1255,6 @@ static void trace_sbiconcontroller_prepare_today(id self, SEL selector)
 }
 
 
-/* H685e: H685d showed a main-run-loop observer callback never reached
- * three turns in five minutes - the idle main thread parks in the
- * kernel with fewer than three wake-ups, so waiting for a turn
- * starves the calibration. dispatch_async on the main queue wakes it
- * itself and runs the block on the main thread, which is exactly the
- * documented context for +flush. */
-/* H685f: synchronous main-thread calibration at didFinishLaunching's
- * return. H685e's dispatch_async never ran: the main thread stalled in
- * the telephony synchronous XPC for the whole window, so anything
- * queued to the run loop starves. This runs inline before that stall
- * is possible (didFinishLaunching always completes first), arms the
- * kernel window by emitting the committed line first, and then makes
- * a remoteContextWithOptions RPC - a client-to-server transaction in
- * exactly the channel the probe is looking for. The calibration
- * context is deliberately retained: releasing it would tear down the
- * connection the kernel just learned about. */
-static void h685_f_sync_calibration(void)
-{
-    static bool done;
-    if (done || !pthread_main_np()) {
-        return;
-    }
-    done = true;
-    line("event=h685_control_committed pid=%d ctxid=0x0 mode=sync",
-         getpid());
-    Class ctxClass = NSClassFromString(@"CAContext");
-    if (ctxClass == NULL) {
-        line("event=h685_control_result pid=%d result=no-CAContext",
-             getpid());
-        return;
-    }
-    SEL sel = sel_getUid("remoteContextWithOptions:");
-    if (!((BOOL (*)(id, SEL, SEL)) objc_msgSend)((id)ctxClass,
-            sel_getUid("respondsToSelector:"), sel)) {
-        line("event=h685_control_result pid=%d result=no-selector",
-             getpid());
-        return;
-    }
-    @autoreleasepool {
-        NSMutableDictionary *opts = [NSMutableDictionary dictionary];
-        opts[@"displayId"] = @(1);
-        opts[@"secure"] = @(0);
-        @try {
-            id ctx = ((id (*)(id, SEL, id)) objc_msgSend)((id)ctxClass,
-                sel, opts);
-            unsigned long long cid = 0;
-            read_integer(ctx, "contextId", &cid);
-            line("event=h685_control_ctx pid=%d made=%d id=0x%llx",
-                 getpid(), ctx ? 1 : 0, cid);
-        } @catch (id ignored) {
-            line("event=h685_control_result pid=%d result=exception",
-                 getpid());
-        }
-    }
-}
-
 static void trace_application_run(id self, SEL selector)
 {
     h848_stage_mark(kH848ApplicationRun);
@@ -1354,7 +1269,7 @@ static void trace_application_run(id self, SEL selector)
     line("event=h557_ui_run_enter pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
     gDidFinishReturned = true;
-    schedule_h557_post_run_snapshot();
+    if constexpr (kH966DeepSnapshots) schedule_h557_post_run_snapshot();
     ((void (*)(id, SEL)) gApplicationRunOriginal)(self, selector);
     line("event=h557_ui_run_return pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
@@ -1837,13 +1752,20 @@ int proc_name(int pid, void *buffer, uint32_t buffersize);
 static bool connect_accelerator(void)
 {
     if (gConnection) return true;
+    if (gAcceleratorUnavailable) return false;
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
                                                         IOServiceMatching("IOAcceleratorES"));
-    if (!service) return false;
+    if (!service) {
+        gAcceleratorUnavailable = 1;
+        return false;
+    }
     io_connect_t connection = 0;
     kern_return_t status = IOServiceOpen(service, mach_task_self(), 0, &connection);
     IOObjectRelease(service);
-    if (status != KERN_SUCCESS || !connection) return false;
+    if (status != KERN_SUCCESS || !connection) {
+        gAcceleratorUnavailable = 1;
+        return false;
+    }
     uint32_t probe[2] = { kTunnelMagic, 0xffffffffu };
     for (uint32_t selector = 0; selector < 256; ++selector) {
         if (IOConnectCallStructMethod(connection, selector, probe, sizeof probe, NULL, NULL) ==
@@ -1854,6 +1776,7 @@ static bool connect_accelerator(void)
         }
     }
     IOServiceClose(connection);
+    gAcceleratorUnavailable = 1;
     return false;
 }
 
@@ -2242,13 +2165,35 @@ static void publish_desktop_context_summary(unsigned created, unsigned onDisplay
     }
 }
 
+static bool h966_console_progress_line(const char *text)
+{
+    static const char *const prefixes[] = {
+        "event=h513_constructor",
+        "event=h541_did_finish",
+        "event=h557_complete_startup",
+        "event=h557_ui_run",
+        "event=h700_return_snapshot",
+        "event=h848_stage_hooks",
+        "event=h853_observer_image_enter",
+        "event=h949_",
+        "event=h950_",
+        "event=h962_",
+        "event=h966_",
+    };
+    if (!text) return false;
+    for (const char *prefix : prefixes) {
+        if (strncmp(text, prefix, strlen(prefix)) == 0) return true;
+    }
+    return false;
+}
+
 static void emit_internal(const char *text, bool reserved)
 {
     if (!text || (!reserved && gBudget == 0)) return;
     if (!reserved) --gBudget;
 
     if (gConsole == -2) gConsole = open("/dev/console", O_WRONLY | O_NOCTTY);
-    if (gConsole >= 0) {
+    if (gConsole >= 0 && (reserved || h966_console_progress_line(text))) {
         char output[kMaxLog + 24];
         int length = snprintf(output, sizeof output, "H436_SBSCENE: %s\n", text);
         if (length > 0) {
@@ -4017,58 +3962,47 @@ static void install_ca_event_hooks(void)
     Class layerHost = NSClassFromString(@"CALayerHost");
     Class context = NSClassFromString(@"CAContext");
     Class layer = NSClassFromString(@"CALayer");
-    Class transaction = NSClassFromString(@"CATransaction");
     Class window = NSClassFromString(@"UIWindow");
     Class windowScene = NSClassFromString(@"UIWindowScene");
     Class applicationClass = NSClassFromString(@"UIApplication");
-    const bool hostId = install_instance_hook(
+    const bool hostId = kH966LegacyDiagnosticHooks && install_instance_hook(
         layerHost, "setContextId:", (IMP) trace_layer_host_context_id,
         &gLayerHostSetContextId);
-    const bool hostVisible = install_instance_hook(
+    const bool hostVisible = kH966LegacyDiagnosticHooks && install_instance_hook(
         layerHost, "layerDidBecomeVisible:", (IMP) trace_layer_host_visible,
         &gLayerHostDidBecomeVisible);
-    const bool contextLayer = install_instance_hook(
+    const bool contextLayer = kH966LegacyDiagnosticHooks && install_instance_hook(
         context, "setLayer:", (IMP) trace_context_set_layer, &gContextSetLayer);
-    const bool contextRemote = install_class_hook(
+    const bool contextRemote = kH966LegacyDiagnosticHooks && install_class_hook(
         context, "remoteContextWithOptions:",
         (IMP) trace_context_remote_with_options, &gContextRemoteWithOptions);
-    const bool contents = install_instance_hook(
+    const bool contents = kH966LegacyDiagnosticHooks && install_instance_hook(
         layer, "setContents:", (IMP) trace_layer_set_contents, &gLayerSetContents);
-    const bool commit = install_instance_hook(
+    const bool commit = kH966LegacyDiagnosticHooks && install_instance_hook(
         layer, "_didCommitLayer:", (IMP) trace_layer_did_commit, &gLayerDidCommit);
-    const bool flush = install_class_hook(
-        transaction, "flushAsRunLoopObserver",
-        (IMP) trace_transaction_flush, &gTransactionFlushAsRunLoopObserver);
-    /* H670: the public entries, plus the local positive control described above. */
-    const bool flushPublic = install_class_hook(
-        transaction, "flush", (IMP) trace_transaction_flush_public,
-        &gTransactionFlushPublicOriginal);
-    const bool commitPublic = install_class_hook(
-        transaction, "commit", (IMP) trace_transaction_commit_public,
-        &gTransactionCommitPublicOriginal);
-    line_reserved("event=h670_tx_hooks flush_public=%d commit_public=%d loopback=%d control=%d", flushPublic ? 1 : 0, commitPublic ? 1 : 0, (flushPublic && transaction) ? 1 : 0, gTxControlHit);
-    if (flushPublic && transaction) {
-        ((void (*)(id, SEL)) objc_msgSend)((id)transaction, sel_registerName("flush"));
-        gTxControlHit = gTxFlushCount > 0 ? 1 : 0;
-        line_reserved("event=h670_tx_control flushes=%u control=%d", gTxFlushCount, gTxControlHit);
-    }
-    const bool windowHidden = install_instance_hook(
+    /* H966: transaction counting was diagnostic-only. Its positive control
+     * performed a synchronous extra flush during launch, and its hooks ran on
+     * every CoreAnimation transaction. Keep the counters at zero and do not
+     * alter transaction timing in the startup candidate. */
+    const bool flush = false;
+    line_reserved("event=h966_ca_hooks transaction_hooks=0 positive_control=0");
+    const bool windowHidden = kH966LegacyDiagnosticHooks && install_instance_hook(
         window, "_setHidden:forced:", (IMP) trace_window_set_hidden,
         &gWindowSetHidden);
-    const bool windowMakeVisible = install_instance_hook(
+    const bool windowMakeVisible = kH966LegacyDiagnosticHooks && install_instance_hook(
         window, "makeKeyAndVisible", (IMP) trace_window_make_key_visible,
         &gWindowMakeKeyAndVisible);
-    const bool windowSceneVisible = install_instance_hook(
+    const bool windowSceneVisible = kH966LegacyDiagnosticHooks && install_instance_hook(
         windowScene, "_delegate_windowDidBecomeVisible:",
         (IMP) trace_window_scene_visible, &gWindowSceneDidBecomeVisible);
-    const bool applicationShared = install_class_hook(
+    const bool applicationShared = kH966LegacyDiagnosticHooks && install_class_hook(
         applicationClass, "sharedApplication",
         (IMP) trace_application_shared_application,
         &gApplicationSharedApplication);
-    const bool applicationSendEvent = install_instance_hook(
+    const bool applicationSendEvent = kH966LegacyDiagnosticHooks && install_instance_hook(
         applicationClass, "sendEvent:", (IMP) trace_application_send_event,
         &gApplicationSendEventOriginal);
-    const bool windowSendEvent = install_instance_hook(
+    const bool windowSendEvent = kH966LegacyDiagnosticHooks && install_instance_hook(
         window, "sendEvent:", (IMP) trace_window_send_event,
         &gWindowSendEventOriginal);
     if (applicationSendEvent) {
@@ -4081,7 +4015,7 @@ static void install_ca_event_hooks(void)
                   getpid(), applicationSendEvent ? 1 : 0,
                   windowSendEvent ? 1 : 0);
     Class springboard = NSClassFromString(@"SpringBoard");
-    const bool springboardStatusServerSkipped = install_instance_hook(
+    const bool springboardStatusServerSkipped = kH966LegacyDiagnosticHooks && install_instance_hook(
         springboard, "_startSystemStatusServerAndFriends",
         (IMP) trace_springboard_start_system_status_server,
         &gSpringBoardStartSystemStatusServer);
@@ -4108,48 +4042,48 @@ static void install_ca_event_hooks(void)
         (IMP) trace_springboard_setup_hud, &gSpringBoardSetupHUDOriginal);
     h962_install_setup_policy_hooks();
     Class soundController = NSClassFromString(@"SBSoundController");
-    const bool soundSharedObserved = install_class_hook(
+    const bool soundSharedObserved = kH966LegacyDiagnosticHooks && install_class_hook(
         soundController, "sharedInstance",
         (IMP) trace_sound_controller_shared_instance,
         &gSoundControllerSharedInstanceOriginal);
-    const bool soundInitObserved = install_instance_hook(
+    const bool soundInitObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         soundController, "init", (IMP) trace_sound_controller_init,
         &gSoundControllerInitOriginal);
     Class ringerControl = NSClassFromString(@"SBRingerControl");
-    const bool ringerInitObserved = install_instance_hook(
+    const bool ringerInitObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         ringerControl, "initWithBannerManager:soundController:",
         (IMP) trace_ringer_control_init, &gRingerControlInitOriginal);
     Class statusDataChangeLog = NSClassFromString(@"STStatusDomainDataChangeLog");
-    const bool statusDataLogObserved = install_instance_hook(
+    const bool statusDataLogObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         statusDataChangeLog, "initWithRecordKeys:",
         (IMP) trace_status_domain_data_change_log_init,
         &gStatusDomainDataChangeLogInitOriginal);
     Class telephonyManager = NSClassFromString(@"SBTelephonyManager");
-    const bool telephonySharedObserved = install_class_hook(
+    const bool telephonySharedObserved = kH966LegacyDiagnosticHooks && install_class_hook(
         telephonyManager, "sharedTelephonyManager",
         (IMP) trace_telephony_manager_shared,
         &gTelephonyManagerSharedOriginal);
-    const bool telephonySharedCreatingObserved = install_class_hook(
+    const bool telephonySharedCreatingObserved = kH966LegacyDiagnosticHooks && install_class_hook(
         telephonyManager, "sharedTelephonyManagerCreatingIfNecessary:",
         (IMP) trace_telephony_manager_shared_creating,
         &gTelephonyManagerSharedCreatingOriginal);
-    const bool telephonyInitObserved = install_instance_hook(
+    const bool telephonyInitObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         telephonyManager, "init", (IMP) trace_telephony_manager_init,
         &gTelephonyManagerInitOriginal);
     Class applicationController = NSClassFromString(@"SBApplicationController");
-    const bool applicationControllerInitObserved = install_instance_hook(
+    const bool applicationControllerInitObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         applicationController, "init", (IMP) trace_application_controller_init,
         &gApplicationControllerInitOriginal);
     Class applicationLibrary = NSClassFromString(@"FBSApplicationLibrary");
-    const bool installedApplicationObserved = install_instance_hook(
+    const bool installedApplicationObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         applicationLibrary, "installedApplicationWithBundleIdentifier:",
         (IMP) trace_application_library_installed_application,
         &gApplicationLibraryInstalledApplicationOriginal);
-    const bool installedApplicationsObserved = install_instance_hook(
+    const bool installedApplicationsObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         applicationLibrary, "installedApplicationsForBundleIdentifier:",
         (IMP) trace_application_library_installed_applications,
         &gApplicationLibraryInstalledApplicationsOriginal);
-    const bool allInstalledApplicationsObserved = install_instance_hook(
+    const bool allInstalledApplicationsObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         applicationLibrary, "allInstalledApplications",
         (IMP) trace_application_library_all_installed_applications,
         &gApplicationLibraryAllInstalledApplicationsOriginal);
@@ -4208,16 +4142,16 @@ static void install_h557_startup_hooks(void)
         "_completeStartupAfterMainSceneConnect:",
         (IMP) trace_springboard_complete_startup,
         &gSpringBoardCompleteStartupOriginal);
-    const bool uiControllerShared = install_class_hook(
+    const bool uiControllerShared = kH966LegacyDiagnosticHooks && install_class_hook(
         NSClassFromString(@"SBUIController"), "sharedInstance",
         (IMP) trace_springboard_ui_controller_shared,
         &gSpringBoardUIControllerSharedOriginal);
-    const bool iconControllerInit = install_instance_hook(
+    const bool iconControllerInit = kH966LegacyDiagnosticHooks && install_instance_hook(
         NSClassFromString(@"SBIconController"),
         "initWithMainDisplayWindowScene:",
         (IMP) trace_springboard_icon_controller_init,
         &gSpringBoardIconControllerInitOriginal);
-    const bool chronoSubscribe = install_instance_hook(
+    const bool chronoSubscribe = kH966LegacyDiagnosticHooks && install_instance_hook(
         chronoServicesClass,
         "_subscribeToExtensions",
         (IMP) trace_chrono_services_subscribe,
@@ -4229,40 +4163,40 @@ static void install_h557_startup_hooks(void)
         NSClassFromString(@"UIApplication"), "_run",
         (IMP) trace_application_run, &gApplicationRunOriginal);
     Class bsServiceProxy = NSClassFromString(@"BSXPCServiceConnectionProxy");
-    const bool bsProxyCreateObserved = install_class_hook(
+    const bool bsProxyCreateObserved = kH966LegacyDiagnosticHooks && install_class_hook(
         bsServiceProxy, "createImplementationOfProtocol:forClass:withName:",
         (IMP) trace_bsservice_proxy_create, &gBSServiceProxyCreateOriginal);
     Class bsMessage = NSClassFromString(@"BSXPCServiceConnectionMessage");
-    const bool bsSendObserved = install_instance_hook(
+    const bool bsSendObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         bsMessage, "sendSynchronouslyWithError:",
         (IMP) trace_bsxpc_message_send_synchronously,
         &gBSXPCServiceMessageSendSynchronouslyOriginal);
     Class activityCenter = NSClassFromString(@"ACActivityCenter");
-    const bool activityCenterInitObserved = install_instance_hook(
+    const bool activityCenterInitObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         activityCenter, "init", (IMP) trace_ac_activity_center_init,
         &gACActivityCenterInitOriginal);
-    const bool activityDescriptorsObserved = install_instance_hook(
+    const bool activityDescriptorsObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         activityCenter, "observeDescriptorsWithHandler:",
         (IMP) trace_ac_activity_center_observe_descriptors,
         &gACActivityCenterObserveDescriptorsOriginal);
-    const bool activityContentUpdatesObserved = install_instance_hook(
+    const bool activityContentUpdatesObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         activityCenter, "observeContentUpdatesWithHandler:",
         (IMP) trace_ac_activity_center_observe_content_updates,
         &gACActivityCenterObserveContentUpdatesOriginal);
-    const bool activityReducedPushBudgetObserved = install_instance_hook(
+    const bool activityReducedPushBudgetObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         activityCenter, "observeActivitiesExceedingReducedPushBudgetWithHandler:",
         (IMP) trace_ac_activity_center_observe_reduced_push_budget,
         &gACActivityCenterObserveReducedPushBudgetOriginal);
-    const bool activityIsActiveObserved = install_instance_hook(
+    const bool activityIsActiveObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         activityCenter, "isActivityActive:",
         (IMP) trace_ac_activity_center_is_activity_active,
         &gACActivityCenterIsActivityActiveOriginal);
-    const bool activitiesEnabledObserved = install_instance_hook(
+    const bool activitiesEnabledObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         activityCenter, "areActivitiesEnabled",
         (IMP) trace_ac_activity_center_are_activities_enabled,
         &gACActivityCenterAreActivitiesEnabledOriginal);
     Class activityAuthorization = NSClassFromString(@"ACActivityAuthorization");
-    const bool activityAuthorizationInitObserved = install_instance_hook(
+    const bool activityAuthorizationInitObserved = kH966LegacyDiagnosticHooks && install_instance_hook(
         activityAuthorization, "init",
         (IMP) trace_ac_activity_authorization_init,
         &gACActivityAuthorizationInitOriginal);
@@ -4792,8 +4726,10 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
              process ? process : "?", getpid());
         return;
     }
-    h964_apply_software_ui_policy();
     h848_start_stage_worker();
+    line_reserved("event=h966_observer_reduction legacy_hooks=%d deep_snapshots=%d tx_hooks=0 positive_control=0 accelerator_retry=0 pid=%d",
+                  kH966LegacyDiagnosticHooks ? 1 : 0,
+                  kH966DeepSnapshots ? 1 : 0, getpid());
     h858_constructor_trace(kH858StepConstructorEnterLine, 1);
     line("event=h513_constructor_enter process=%s pid=%d",
          process ? process : "?", getpid());
@@ -4817,26 +4753,10 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
     dlopen("/System/Library/PrivateFrameworks/ManagedConfiguration.framework/ManagedConfiguration",
            RTLD_NOW);
     h858_constructor_trace(kH858StepManagedConfiguration, 2);
-    h858_constructor_trace(kH858StepSystemStatus, 1);
-    dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus",
-           RTLD_NOW);
-    h858_constructor_trace(kH858StepSystemStatus, 2);
-    h858_constructor_trace(kH858StepSystemStatusServer, 1);
-    dlopen("/System/Library/PrivateFrameworks/SystemStatusServer.framework/SystemStatusServer",
-           RTLD_NOW);
-    h858_constructor_trace(kH858StepSystemStatusServer, 2);
     h858_constructor_trace(kH858StepChronoServices, 1);
     dlopen("/System/Library/PrivateFrameworks/ChronoServices.framework/ChronoServices",
            RTLD_NOW);
     h858_constructor_trace(kH858StepChronoServices, 2);
-    h858_constructor_trace(kH858StepBoardServices, 1);
-    dlopen("/System/Library/PrivateFrameworks/BoardServices.framework/BoardServices",
-           RTLD_NOW);
-    h858_constructor_trace(kH858StepBoardServices, 2);
-    h858_constructor_trace(kH858StepActivityKit, 1);
-    dlopen("/System/Library/Frameworks/ActivityKit.framework/ActivityKit",
-           RTLD_NOW);
-    h858_constructor_trace(kH858StepActivityKit, 2);
     h858_constructor_trace(kH858StepQuartzCore, 1);
     dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
     h858_constructor_trace(kH858StepQuartzCore, 2);
@@ -4865,7 +4785,7 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
     install_application_notifications();
     h858_constructor_trace(kH858StepApplicationNotifications, 2);
     h858_constructor_trace(kH858StepSceneProbe, 1);
-    schedule_application_scene_probe(0);
+    if constexpr (kH966DeepSnapshots) schedule_application_scene_probe(0);
     h858_constructor_trace(kH858StepSceneProbe, 2);
 
     pthread_t reporter;

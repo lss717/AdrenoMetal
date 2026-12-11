@@ -75,7 +75,7 @@ static unsigned gPostDidFinishTransactionEventCount;
 static bool gVisibilitySnapshotScheduled;
 static bool gApplicationSceneProbeStarted;
 static bool gDidFinishReturned;
-static bool gPostDidFinishSnapshotStarted;
+static bool __attribute__((unused)) gPostDidFinishSnapshotStarted;
 static bool gH557PostRunSnapshotScheduled;
 static std::terminate_handler gPreviousTerminateHandler;
 static struct sigaction gPreviousAbortAction;
@@ -4459,7 +4459,7 @@ static void h557_capture_post_run_state(const char *phase)
     log_application_scene_state(phase);
 }
 
-static void schedule_h557_post_run_snapshot(void)
+static void __attribute__((unused)) schedule_h557_post_run_snapshot(void)
 {
     if (gH557PostRunSnapshotScheduled) return;
     gH557PostRunSnapshotScheduled = true;

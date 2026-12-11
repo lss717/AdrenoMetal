@@ -1632,8 +1632,9 @@ static void trace_lockdown_setup_activation_state(id self, SEL selector)
     int32_t before = 0;
     const int32_t after = 2;
     if (self && gH962LockdownStateOffset >= 0) {
-        memcpy(&before, (const char *)self + gH962LockdownStateOffset, sizeof before);
-        memcpy((char *)self + gH962LockdownStateOffset, &after, sizeof after);
+        char *objectBytes = (char *)(__bridge void *)self;
+        memcpy(&before, objectBytes + gH962LockdownStateOffset, sizeof before);
+        memcpy(objectBytes + gH962LockdownStateOffset, &after, sizeof after);
         __atomic_store_n(&gH962ActivationBefore, before, __ATOMIC_RELEASE);
         __atomic_store_n(&gH962ActivationAfter, after, __ATOMIC_RELEASE);
         __atomic_fetch_or(&gH962HookMask, kH962ActivationForced, __ATOMIC_RELEASE);

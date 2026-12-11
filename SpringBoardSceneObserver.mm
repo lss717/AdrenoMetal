@@ -55,8 +55,10 @@ static uint32_t gSelector;
 static unsigned gBudget = 1024;
 static int gConsole = -2;
 static int gAcceleratorUnavailable;
-static constexpr bool kH966LegacyDiagnosticHooks = false;
-static constexpr bool kH966DeepSnapshots = false;
+/* H967 restores the complete H963 hook/snapshot surface because several
+ * apparently diagnostic wrappers also carry compatibility behavior. */
+static constexpr bool kH966LegacyDiagnosticHooks = true;
+static constexpr bool kH966DeepSnapshots = true;
 static unsigned gViewBudget;
 static unsigned gLayerBudget;
 static uint32_t gHostContextIds[8];
@@ -315,6 +317,7 @@ static void trace_cxx_terminate();
 static void trace_application_send_event(id self, SEL selector, id event);
 static void trace_window_send_event(id self, SEL selector, id event);
 static void rearm_exception_reporters(const char *site);
+static void h685_f_sync_calibration(void);
 static void schedule_application_scene_probe(unsigned tick);
 static void log_application_scene_state(const char *phase);
 static void snapshot_windows(const char *scope, id owner, unsigned sample);
@@ -876,6 +879,10 @@ static void trace_springboard_application_did_finish(
     h848_stage_mark(kH848DidFinishEnter);
     line("event=h541_did_finish_enter pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
+    h848_stage_mark(kH852CalibrationEnter);
+    h685_f_sync_calibration();
+    h848_stage_mark(kH852CalibrationReturn);
+    line("event=h685_f_returned pid=%d", getpid());
     h848_stage_mark(kH852OriginalDidFinishEnter);
     h853_start_did_finish_sampler();
     ((void (*)(id, SEL, id)) gSpringBoardApplicationDidFinishLaunching)(
@@ -885,6 +892,7 @@ static void trace_springboard_application_did_finish(
     h848_stage_mark(kH848DidFinishReturn);
     line("event=h541_did_finish_return pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
+    line("event=h685_f_done pid=%d ran=%d", getpid(), 1);
     gDidFinishReturned = true;
     h962_ensure_setup_sentinel("did-finish-return");
     if constexpr (kH966DeepSnapshots) {
@@ -1017,14 +1025,22 @@ static id trace_springboard_complete_startup(id self, SEL selector, id scene)
     }
     __atomic_fetch_or(&gH947CompleteStartupPhase, kH947OriginalCallReturn,
                       __ATOMIC_RELEASE);
+    uintptr_t h700_words[3] = { 0, 0, 0 };
     const char *h700_class = "-";
     if (result) {
+        volatile const uintptr_t *h700_w = (volatile const uintptr_t *)(__bridge const void *) result;
+        h700_words[0] = h700_w[0];
+        h700_words[1] = h700_w[1];
+        h700_words[2] = h700_w[2];
         h700_class = class_name_or_nil(result);
     }
     rearm_exception_reporters("complete-startup-return");
-    line("event=h700_return_snapshot pid=%d main=%d result=%p rcls=%.40s caught=%d block_patch=0",
+    line("event=h700_return_snapshot pid=%d main=%d result=%p rcls=%.40s "
+         "isa=0x%lx w8=0x%lx invoke=0x%lx caught=%d",
          getpid(), pthread_main_np(), (__bridge void *) result, h700_class,
-         h704_caught);
+         (unsigned long)h700_words[0], (unsigned long)h700_words[1],
+         (unsigned long)h700_words[2], h704_caught);
+    h704_patch_block(result, h700_class);
     h848_stage_mark(kH848CompleteStartupReturn);
     __atomic_fetch_or(&gH947CompleteStartupPhase, kH947WrapperReturn,
                       __ATOMIC_RELEASE);
@@ -1255,6 +1271,49 @@ static void trace_sbiconcontroller_prepare_today(id self, SEL selector)
          getpid(), pthread_main_np(), (__bridge void *) self);
 }
 
+
+/* H685f: synchronous main-thread calibration retained as part of H963's
+ * compatibility baseline. It creates one real remote CA context before the
+ * telephony XPC path can stall the main run loop. */
+static void h685_f_sync_calibration(void)
+{
+    static bool done;
+    if (done || !pthread_main_np()) {
+        return;
+    }
+    done = true;
+    line("event=h685_control_committed pid=%d ctxid=0x0 mode=sync",
+         getpid());
+    Class ctxClass = NSClassFromString(@"CAContext");
+    if (ctxClass == NULL) {
+        line("event=h685_control_result pid=%d result=no-CAContext",
+             getpid());
+        return;
+    }
+    SEL sel = sel_getUid("remoteContextWithOptions:");
+    if (!((BOOL (*)(id, SEL, SEL)) objc_msgSend)((id)ctxClass,
+            sel_getUid("respondsToSelector:"), sel)) {
+        line("event=h685_control_result pid=%d result=no-selector",
+             getpid());
+        return;
+    }
+    @autoreleasepool {
+        NSMutableDictionary *opts = [NSMutableDictionary dictionary];
+        opts[@"displayId"] = @(1);
+        opts[@"secure"] = @(0);
+        @try {
+            id ctx = ((id (*)(id, SEL, id)) objc_msgSend)((id)ctxClass,
+                sel, opts);
+            unsigned long long cid = 0;
+            read_integer(ctx, "contextId", &cid);
+            line("event=h685_control_ctx pid=%d made=%d id=0x%llx",
+                 getpid(), ctx ? 1 : 0, cid);
+        } @catch (id ignored) {
+            line("event=h685_control_result pid=%d result=exception",
+                 getpid());
+        }
+    }
+}
 
 static void trace_application_run(id self, SEL selector)
 {
@@ -2166,7 +2225,7 @@ static void publish_desktop_context_summary(unsigned created, unsigned onDisplay
     }
 }
 
-static bool h966_console_progress_line(const char *text)
+static bool h967_console_progress_line(const char *text)
 {
     static const char *const prefixes[] = {
         "event=h513_constructor",
@@ -2179,7 +2238,7 @@ static bool h966_console_progress_line(const char *text)
         "event=h949_",
         "event=h950_",
         "event=h962_",
-        "event=h966_",
+        "event=h967_",
     };
     if (!text) return false;
     for (const char *prefix : prefixes) {
@@ -2194,7 +2253,7 @@ static void emit_internal(const char *text, bool reserved)
     if (!reserved) --gBudget;
 
     if (gConsole == -2) gConsole = open("/dev/console", O_WRONLY | O_NOCTTY);
-    if (gConsole >= 0 && (reserved || h966_console_progress_line(text))) {
+    if (gConsole >= 0 && (reserved || h967_console_progress_line(text))) {
         char output[kMaxLog + 24];
         int length = snprintf(output, sizeof output, "H436_SBSCENE: %s\n", text);
         if (length > 0) {
@@ -3984,12 +4043,12 @@ static void install_ca_event_hooks(void)
         layer, "setContents:", (IMP) trace_layer_set_contents, &gLayerSetContents);
     const bool commit = kH966LegacyDiagnosticHooks && install_instance_hook(
         layer, "_didCommitLayer:", (IMP) trace_layer_did_commit, &gLayerDidCommit);
-    /* H966: transaction counting was diagnostic-only. Its positive control
+    /* H967: transaction counting is diagnostic-only. Its positive control
      * performed a synchronous extra flush during launch, and its hooks ran on
      * every CoreAnimation transaction. Keep the counters at zero and do not
      * alter transaction timing in the startup candidate. */
     const bool flush = false;
-    line_reserved("event=h966_ca_hooks transaction_hooks=0 positive_control=0");
+    line_reserved("event=h967_ca_hooks transaction_hooks=0 positive_control=0");
     const bool windowHidden = kH966LegacyDiagnosticHooks && install_instance_hook(
         window, "_setHidden:forced:", (IMP) trace_window_set_hidden,
         &gWindowSetHidden);
@@ -4731,7 +4790,7 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
         return;
     }
     h848_start_stage_worker();
-    line_reserved("event=h966_observer_reduction legacy_hooks=%d deep_snapshots=%d tx_hooks=0 positive_control=0 accelerator_retry=0 pid=%d",
+    line_reserved("event=h967_observer_reduction compatibility_hooks=%d deep_snapshots=%d tx_hooks=0 positive_control=0 accelerator_retry=0 pid=%d",
                   kH966LegacyDiagnosticHooks ? 1 : 0,
                   kH966DeepSnapshots ? 1 : 0, getpid());
     h858_constructor_trace(kH858StepConstructorEnterLine, 1);
@@ -4757,10 +4816,26 @@ __attribute__((constructor)) static void h481_observer_constructor(void)
     dlopen("/System/Library/PrivateFrameworks/ManagedConfiguration.framework/ManagedConfiguration",
            RTLD_NOW);
     h858_constructor_trace(kH858StepManagedConfiguration, 2);
+    h858_constructor_trace(kH858StepSystemStatus, 1);
+    dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus",
+           RTLD_NOW);
+    h858_constructor_trace(kH858StepSystemStatus, 2);
+    h858_constructor_trace(kH858StepSystemStatusServer, 1);
+    dlopen("/System/Library/PrivateFrameworks/SystemStatusServer.framework/SystemStatusServer",
+           RTLD_NOW);
+    h858_constructor_trace(kH858StepSystemStatusServer, 2);
     h858_constructor_trace(kH858StepChronoServices, 1);
     dlopen("/System/Library/PrivateFrameworks/ChronoServices.framework/ChronoServices",
            RTLD_NOW);
     h858_constructor_trace(kH858StepChronoServices, 2);
+    h858_constructor_trace(kH858StepBoardServices, 1);
+    dlopen("/System/Library/PrivateFrameworks/BoardServices.framework/BoardServices",
+           RTLD_NOW);
+    h858_constructor_trace(kH858StepBoardServices, 2);
+    h858_constructor_trace(kH858StepActivityKit, 1);
+    dlopen("/System/Library/Frameworks/ActivityKit.framework/ActivityKit",
+           RTLD_NOW);
+    h858_constructor_trace(kH858StepActivityKit, 2);
     h858_constructor_trace(kH858StepQuartzCore, 1);
     dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
     h858_constructor_trace(kH858StepQuartzCore, 2);

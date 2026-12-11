@@ -26,6 +26,7 @@ extern "C" kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_n
 #include <exception>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -157,7 +158,23 @@ static volatile uint32_t gH961FrameAImageHash;
 static volatile uint32_t gH961FrameAOffset;
 static volatile uint32_t gH961FrameBImageHash;
 static volatile uint32_t gH961FrameBOffset;
+static volatile uint32_t gH962HookMask;
+static volatile uint32_t gH962ReasonCount;
+static volatile uint32_t gH962SentinelSuccess;
+static volatile uint32_t gH962SentinelFailure;
+static volatile int32_t gH962SentinelErrno;
+static volatile uint32_t gH962ActivationCount;
+static volatile int32_t gH962ActivationBefore;
+static volatile int32_t gH962ActivationAfter;
+static ptrdiff_t gH962LockdownStateOffset = -1;
+static IMP gH962SetupReasonOriginal;
+static IMP gH962LockdownActivationOriginal;
+static bool gH962SetupReasonHooked;
+static bool gH962LockdownActivationHooked;
+static bool gH962InstallReported;
 static void h961_capture_callers(uint64_t fp);
+static void h962_install_setup_policy_hooks(void);
+static void h962_ensure_setup_sentinel(const char *site);
 static volatile int gH949DirectUnlockStarted;
 static volatile int gH949DirectUnlockIssued;
 static volatile int gH949DirectUnlockManagerSeen;
@@ -171,6 +188,22 @@ enum : uint32_t {
     kH947OriginalCallEnter = 1u << 1,
     kH947OriginalCallReturn = 1u << 2,
     kH947WrapperReturn = 1u << 3,
+};
+
+enum : uint32_t {
+    kH962SetupClass = 1u << 0,
+    kH962SetupMethod = 1u << 1,
+    kH962SetupEncoding = 1u << 2,
+    kH962SetupHook = 1u << 3,
+    kH962LockdownClass = 1u << 4,
+    kH962LockdownMethod = 1u << 5,
+    kH962LockdownEncoding = 1u << 6,
+    kH962LockdownIvar = 1u << 7,
+    kH962LockdownHook = 1u << 8,
+    kH962ReasonCalled = 1u << 9,
+    kH962SentinelSuccess = 1u << 10,
+    kH962SentinelFailure = 1u << 11,
+    kH962ActivationForced = 1u << 12,
 };
 
 enum : uint32_t {
@@ -389,14 +422,13 @@ static void *h848_stage_worker(void *context __unused)
     for (;;) {
         const uint32_t stage = __atomic_load_n(&gH848StageMask, __ATOMIC_ACQUIRE);
         snprintf(thread_name, sizeof thread_name,
-                 "H848S-%08x-P%xN%x-F%08x.%x-G%08x.%x",
+                 "H848S-%08x-P%xN%x-S%x-C%x-E%x",
                  stage,
                  __atomic_load_n(&gH947CompleteStartupPhase, __ATOMIC_ACQUIRE),
                  __atomic_load_n(&gH947SampleCount, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH961FrameAImageHash, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH961FrameAOffset, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH961FrameBImageHash, __ATOMIC_ACQUIRE),
-                 __atomic_load_n(&gH961FrameBOffset, __ATOMIC_ACQUIRE));
+                 __atomic_load_n(&gH962HookMask, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH962ReasonCount, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&gH962SentinelErrno, __ATOMIC_ACQUIRE));
         (void) pthread_setname_np(thread_name);
         sleep(1);
     }
@@ -416,6 +448,7 @@ static BOOL trace_by_setup_assistant_needs_to_run(void)
 {
     line("event=h547_by_setup_assistant_needs_to_run_bypass pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
+    h962_ensure_setup_sentinel("public-needs-to-run");
     return NO;
 }
 
@@ -442,10 +475,37 @@ static void h954_probe_internal_setup(const char *site)
     line_reserved("%s", text);
 }
 
+static void h962_ensure_setup_sentinel(const char *site)
+{
+    errno = 0;
+    sem_t *sentinel = sem_open("purplebuddy.sentinel", O_CREAT, 0644, 0);
+    const int openError = sentinel == SEM_FAILED ? errno : 0;
+    int closeError = 0;
+    if (sentinel != SEM_FAILED) {
+        if (sem_close(sentinel) != 0) closeError = errno;
+        __atomic_add_fetch(&gH962SentinelSuccess, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_or(&gH962HookMask, kH962SentinelSuccess, __ATOMIC_RELEASE);
+        __atomic_store_n(&gH962SentinelErrno, 0, __ATOMIC_RELEASE);
+    } else {
+        __atomic_add_fetch(&gH962SentinelFailure, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_or(&gH962HookMask, kH962SentinelFailure, __ATOMIC_RELEASE);
+        __atomic_store_n(&gH962SentinelErrno, openError, __ATOMIC_RELEASE);
+    }
+    const uint32_t attempts = __atomic_load_n(&gH962SentinelSuccess, __ATOMIC_ACQUIRE) +
+        __atomic_load_n(&gH962SentinelFailure, __ATOMIC_ACQUIRE);
+    if (attempts <= 8 || (attempts & 31) == 0) {
+        line_reserved("event=h962_setup_sentinel site=%s ok=%d errno=%d close_errno=%d success=%u failure=%u",
+            site, sentinel != SEM_FAILED ? 1 : 0, openError, closeError,
+            __atomic_load_n(&gH962SentinelSuccess, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gH962SentinelFailure, __ATOMIC_ACQUIRE));
+    }
+}
+
 static void trace_by_setup_assistant_prepare_launch_sentinel(void)
 {
     line("event=h548_by_setup_prepare_launch_sentinel_bypass pid=%d thread=%p main=%d",
          getpid(), (void *) pthread_self(), pthread_main_np());
+    h962_ensure_setup_sentinel("public-prepare-launch-sentinel");
 }
 
 struct DyldInterpose {
@@ -809,6 +869,7 @@ static void h949_schedule_direct_unlock(void)
 static void trace_springboard_application_did_finish(
     id self, SEL selector, id notification)
 {
+    h962_install_setup_policy_hooks();
     h954_probe_internal_setup("did-finish-enter");
     h848_stage_mark(kH848DidFinishEnter);
     line("event=h541_did_finish_enter pid=%d thread=%p main=%d",
@@ -828,6 +889,7 @@ static void trace_springboard_application_did_finish(
          getpid(), (void *) pthread_self(), pthread_main_np());
     line("event=h685_f_done pid=%d ran=%d", getpid(), 1);
     gDidFinishReturned = true;
+    h962_ensure_setup_sentinel("did-finish-return");
     schedule_application_scene_probe(0);
     log_application_scene_state("h542_after_did_finish");
 
@@ -848,6 +910,7 @@ static void trace_springboard_application_did_finish(
             gHostContextCount = 0;
             snapshot_windows("h556_post_did_finish", application, 5);
             log_application_scene_state("h556_post_did_finish");
+            h962_ensure_setup_sentinel("post-did-finish-5s");
             line("event=h556_post_did_finish_snapshot_exit pid=%d", getpid());
         });
     }
@@ -1548,14 +1611,54 @@ static id trace_ringer_control_init(id self, SEL selector,
     return control;
 }
 
+static void trace_springboard_setup_required_reason(
+    id self, SEL selector, NSInteger requestedReason)
+{
+    const uint32_t count = __atomic_add_fetch(&gH962ReasonCount, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_or(&gH962HookMask, kH962ReasonCalled, __ATOMIC_RELEASE);
+    if (count <= 8 || (count & 31) == 0) {
+        line_reserved("event=h962_setup_reason count=%u requested=%ld forced=0 pid=%d",
+            count, (long)requestedReason, getpid());
+    }
+    if (gH962SetupReasonOriginal) {
+        ((void (*)(id, SEL, NSInteger))gH962SetupReasonOriginal)(self, selector, 0);
+    }
+    h962_ensure_setup_sentinel("setup-reason-return");
+}
+
+static void trace_lockdown_setup_activation_state(id self, SEL selector)
+{
+    const uint32_t count = __atomic_add_fetch(&gH962ActivationCount, 1, __ATOMIC_RELAXED);
+    int32_t before = 0;
+    const int32_t after = 2;
+    if (self && gH962LockdownStateOffset >= 0) {
+        memcpy(&before, (const char *)self + gH962LockdownStateOffset, sizeof before);
+        memcpy((char *)self + gH962LockdownStateOffset, &after, sizeof after);
+        __atomic_store_n(&gH962ActivationBefore, before, __ATOMIC_RELEASE);
+        __atomic_store_n(&gH962ActivationAfter, after, __ATOMIC_RELEASE);
+        __atomic_fetch_or(&gH962HookMask, kH962ActivationForced, __ATOMIC_RELEASE);
+        if (count <= 8 || (count & 31) == 0) {
+            line_reserved("event=h962_lockdown_activation count=%u object=%p offset=%ld before=%d after=%d source=runtime-ivar",
+                count, (__bridge void *)self, (long)gH962LockdownStateOffset, before, after);
+        }
+    } else if (gH962LockdownActivationOriginal) {
+        line_reserved("event=h962_lockdown_activation count=%u object=%p fallback=original", count,
+            (__bridge void *)self);
+        ((void (*)(id, SEL))gH962LockdownActivationOriginal)(self, selector);
+    }
+}
+
 static id trace_springboard_setup_manager_init(id self, SEL selector)
 {
+    h962_install_setup_policy_hooks();
     h954_probe_internal_setup("setup-manager-enter");
     line_reserved("event=h546_setup_manager_init_enter pid=%d thread=%p main=%d object=%p",
          getpid(), (void *) pthread_self(), pthread_main_np(),
          (__bridge void *) self);
     id manager = ((id (*)(id, SEL)) gSpringBoardSetupManagerInitOriginal)(
         self, selector);
+    h962_install_setup_policy_hooks();
+    h962_ensure_setup_sentinel("setup-manager-return");
     line_reserved("event=h546_setup_manager_init_return pid=%d thread=%p main=%d object=%p",
          getpid(), (void *) pthread_self(), pthread_main_np(),
          (__bridge void *) manager);
@@ -3745,6 +3848,122 @@ static id trace_h848_remote_target(id self, SEL selector)
     return target;
 }
 
+static bool h962_void_self_type(const char *encoding)
+{
+    if (!encoding || encoding[0] != 'v') return false;
+    const char *self = strchr(encoding, '@');
+    if (!self) return false;
+    const char *selector = strchr(self, ':');
+    if (!selector) return false;
+    for (const char *cursor = selector + 1; *cursor; ++cursor) {
+        if (*cursor < '0' || *cursor > '9') return false;
+    }
+    return true;
+}
+
+static bool h962_void_self_integer_type(const char *encoding)
+{
+    if (!encoding || encoding[0] != 'v') return false;
+    const char *self = strchr(encoding, '@');
+    if (!self) return false;
+    const char *selector = strchr(self, ':');
+    if (!selector) return false;
+    const char *cursor = selector + 1;
+    while (*cursor >= '0' && *cursor <= '9') ++cursor;
+    if (*cursor != 'q' && *cursor != 'l' && *cursor != 'i') return false;
+    ++cursor;
+    while (*cursor >= '0' && *cursor <= '9') ++cursor;
+    return *cursor == '\0';
+}
+
+static bool h962_install_checked_instance_hook(Class cls, const char *name,
+    bool (*accept)(const char *), IMP replacement, IMP *original)
+{
+    if (!cls || !original) return false;
+    Method method = class_getInstanceMethod(cls, sel_registerName(name));
+    if (!method) return false;
+    const char *encoding = method_getTypeEncoding(method);
+    if (!accept(encoding)) return false;
+    *original = method_getImplementation(method);
+    method_setImplementation(method, replacement);
+    return true;
+}
+
+static void h962_install_setup_policy_hooks(void)
+{
+    Class setupManager = NSClassFromString(@"SBSetupManager");
+    if (setupManager) {
+        __atomic_fetch_or(&gH962HookMask, kH962SetupClass, __ATOMIC_RELEASE);
+        Method setupMethod = class_getInstanceMethod(
+            setupManager, sel_registerName("_setSetupRequiredReason:"));
+        const char *setupEncoding = setupMethod ? method_getTypeEncoding(setupMethod) : NULL;
+        if (setupMethod) {
+            __atomic_fetch_or(&gH962HookMask, kH962SetupMethod, __ATOMIC_RELEASE);
+            if (h962_void_self_integer_type(setupEncoding)) {
+                __atomic_fetch_or(&gH962HookMask, kH962SetupEncoding, __ATOMIC_RELEASE);
+                if (!gH962SetupReasonHooked) {
+                    gH962SetupReasonHooked = h962_install_checked_instance_hook(
+                        setupManager, "_setSetupRequiredReason:",
+                        h962_void_self_integer_type,
+                        (IMP) trace_springboard_setup_required_reason,
+                        &gH962SetupReasonOriginal);
+                    if (gH962SetupReasonHooked) {
+                        __atomic_fetch_or(&gH962HookMask, kH962SetupHook, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
+        if (!gH962InstallReported) {
+            line_reserved("event=h962_setup_hook class=%d method=%d encoding=%s accepted=%d installed=%d",
+                setupManager ? 1 : 0, setupMethod ? 1 : 0,
+                setupEncoding ? setupEncoding : "-",
+                setupEncoding && h962_void_self_integer_type(setupEncoding) ? 1 : 0,
+                gH962SetupReasonHooked ? 1 : 0);
+        }
+    }
+
+    Class lockdown = NSClassFromString(@"SBLockdownManager");
+    if (lockdown) {
+        __atomic_fetch_or(&gH962HookMask, kH962LockdownClass, __ATOMIC_RELEASE);
+        Method activationMethod = class_getInstanceMethod(
+            lockdown, sel_registerName("_setupActivationState"));
+        const char *activationEncoding = activationMethod
+            ? method_getTypeEncoding(activationMethod) : NULL;
+        if (activationMethod) {
+            __atomic_fetch_or(&gH962HookMask, kH962LockdownMethod, __ATOMIC_RELEASE);
+            if (h962_void_self_type(activationEncoding)) {
+                __atomic_fetch_or(&gH962HookMask, kH962LockdownEncoding, __ATOMIC_RELEASE);
+            }
+        }
+        Ivar state = class_getInstanceVariable(lockdown, "_state");
+        const char *stateEncoding = state ? ivar_getTypeEncoding(state) : NULL;
+        const ptrdiff_t stateOffset = state ? ivar_getOffset(state) : -1;
+        if (stateEncoding && strcmp(stateEncoding, "i") == 0 &&
+            stateOffset > 0 && stateOffset < 0x1000 && (stateOffset & 3) == 0) {
+            gH962LockdownStateOffset = stateOffset;
+            __atomic_fetch_or(&gH962HookMask, kH962LockdownIvar, __ATOMIC_RELEASE);
+        }
+        if (activationMethod && h962_void_self_type(activationEncoding) &&
+            gH962LockdownStateOffset >= 0 && !gH962LockdownActivationHooked) {
+            gH962LockdownActivationHooked = h962_install_checked_instance_hook(
+                lockdown, "_setupActivationState", h962_void_self_type,
+                (IMP) trace_lockdown_setup_activation_state,
+                &gH962LockdownActivationOriginal);
+            if (gH962LockdownActivationHooked) {
+                __atomic_fetch_or(&gH962HookMask, kH962LockdownHook, __ATOMIC_RELEASE);
+            }
+        }
+        if (!gH962InstallReported) {
+            line_reserved("event=h962_activation_hook class=1 method=%d encoding=%s state_enc=%s off=%ld installed=%d",
+                activationMethod ? 1 : 0,
+                activationEncoding ? activationEncoding : "-",
+                stateEncoding ? stateEncoding : "-", (long)stateOffset,
+                gH962LockdownActivationHooked ? 1 : 0);
+        }
+    }
+    if (setupManager && lockdown) gH962InstallReported = true;
+}
+
 static bool install_instance_hook(Class cls, const char *name,
                                   IMP replacement, IMP *original)
 {
@@ -3861,6 +4080,7 @@ static void install_ca_event_hooks(void)
     const bool setupHUDObserved = install_instance_hook(
         springboard, "_setUpHUDControllerAndFriends",
         (IMP) trace_springboard_setup_hud, &gSpringBoardSetupHUDOriginal);
+    h962_install_setup_policy_hooks();
     Class soundController = NSClassFromString(@"SBSoundController");
     const bool soundSharedObserved = install_class_hook(
         soundController, "sharedInstance",
